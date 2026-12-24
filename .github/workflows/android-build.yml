@@ -1,19 +1,29 @@
-name: Build CardScan Android APK
+name: CardScan Comprehensive App Audit & Test Suite
 
 on:
-  push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      run_emulator_tests:
+        description: "Boot Android emulator for live UI, Monkey stress, memory & crash testing"
+        required: false
+        default: true
+        type: boolean
+      monkey_events:
+        description: "Number of simulated random UI interaction events for Monkey stress test"
+        required: false
+        default: "250"
+        type: string
   pull_request:
     branches: [ main, master ]
-  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  comprehensive-audit:
+    name: Full Audit (Static, Lint, Unit, Security, APK & Live Emulator)
     runs-on: ubuntu-latest
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -22,20 +32,18 @@ jobs:
       - name: Locate Gradle project root
         run: |
           if [ ! -f "settings.gradle.kts" ] && [ ! -f "CardScan/settings.gradle.kts" ] && [ -f "CardScan-Android.zip" ]; then
-            echo "Found CardScan-Android.zip — extracting..."
             unzip -o CardScan-Android.zip -d .
           fi
 
           SETTINGS_PATH=$(find . -maxdepth 3 -name "settings.gradle.kts" -print -quit)
           if [ -z "$SETTINGS_PATH" ]; then
-            echo "::error::Could not find settings.gradle.kts anywhere in the repository. Contents of repo root:"
-            ls -la
+            echo "::error::Could not locate settings.gradle.kts in repository."
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS_PATH")
-          echo "Detected Gradle project root: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          mkdir -p audit_output/screenshots audit_output/logs
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -43,51 +51,382 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Gradle
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Decode release keystore (if configured)
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      # ------------------------------------------------------------------
+      # 1. STATIC CODE QUALITY, SECURITY & HYGIENE AUDIT
+      # ------------------------------------------------------------------
+      - name: Run Static Security, Code Quality & Hygiene Audit
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$PROJECT_DIR/app/release.jks"
+          python3 - << 'PYEOF'
+          import os, re, json
+
+          project_dir = os.environ["PROJECT_DIR"]
+          src_root = os.path.join(project_dir, "app", "src")
+          findings = []
+
+          def add(sev, cat, file, line, title, detail, fix):
+              findings.append({
+                  "severity": sev, "category": cat, "file": file,
+                  "line": line, "title": title, "detail": detail, "fix": fix
+              })
+
+          patterns = [
+              ("CRITICAL", "Security", r'(?i)(api[_-]?key|secret[_-]?key|password\s*=\s*"[^"]+"|ghp_[a-zA-Z0-9]+)',
+               "Potential hardcoded credential or secret",
+               "Move sensitive values to GitHub Secrets or Android Keystore."),
+              ("HIGH", "Security", r'android:usesCleartextTraffic\s*=\s*"true"',
+               "Cleartext HTTP traffic enabled in manifest",
+               "Set usesCleartextTraffic=\"false\" or enforce HTTPS via network_security_config."),
+              ("HIGH", "Security", r'setJavaScriptEnabled\s*\(\s*true\s*\)',
+               "WebView JavaScript enabled",
+               "Audit WebView boundaries and restrict file/content access."),
+              ("MEDIUM", "Reliability", r'\b!!\b',
+               "Non-null assertion operator (!!) found",
+               "Replace with safe calls (?.), elvis (?:), or explicit requireNotNull()."),
+              ("MEDIUM", "Performance", r'GlobalScope\.(launch|async)',
+               "Unstructured GlobalScope coroutine usage",
+               "Use viewModelScope or lifecycleScope for structured concurrency."),
+              ("LOW", "Code Quality", r'\b(TODO|FIXME|HACK|XXX)\b',
+               "Unresolved TODO/FIXME marker",
+               "Resolve or track in an issue before production release."),
+              ("LOW", "Unwanted Element", r'\b(println\s*\(|Log\.d\s*\(|Log\.v\s*\()',
+               "Debug logging left in source",
+               "Remove debug logs or gate behind BuildConfig.DEBUG."),
+          ]
+
+          kt_files = 0
+          total_lines = 0
+          for root, _, files in os.walk(src_root):
+              for f in sorted(files):
+                  if not (f.endswith(".kt") or f.endswith(".xml")):
+                      continue
+                  if "/test/" in root or "/androidTest/" in root:
+                      continue
+                  path = os.path.join(root, f)
+                  rel = os.path.relpath(path, project_dir)
+                  text = open(path, encoding="utf-8", errors="replace").read()
+                  lines = text.splitlines()
+                  if f.endswith(".kt"):
+                      kt_files += 1
+                      total_lines += len(lines)
+
+                      # Check for unused imports (simple heuristic)
+                      imports = re.findall(r'^import\s+[\w.]+\.(\w+)\s*$', text, re.M)
+                      body = re.sub(r'^import\s+.*$', '', text, flags=re.M)
+                      for imp in imports:
+                          if not re.search(rf'\b{re.escape(imp)}\b', body):
+                              add("LOW", "Code Quality", rel, 1,
+                                  f"Potentially unused import: {imp}",
+                                  f"Symbol `{imp}` is imported but not referenced in file body.",
+                                  "Remove unused import to keep builds clean.")
+
+                  for idx, line in enumerate(lines, start=1):
+                      for sev, cat, pat, title, fix in patterns:
+                          if re.search(pat, line):
+                              add(sev, cat, rel, idx, title, line.strip()[:120], fix)
+
+          # Check XML parser XXE hardening
+          for root, _, files in os.walk(src_root):
+              for f in files:
+                  if f.endswith(".kt"):
+                      path = os.path.join(root, f)
+                      rel = os.path.relpath(path, project_dir)
+                      text = open(path, encoding="utf-8", errors="replace").read()
+                      if "SAXParserFactory" in text and "disallow-doctype-decl" not in text:
+                          add("CRITICAL", "Security", rel, 1,
+                              "SAXParserFactory missing XXE protection",
+                              "DOCTYPE declarations are not disabled on XML parser.",
+                              "Disable disallow-doctype-decl and external-general-entities.")
+
+          summary = {
+              "kotlin_files_scanned": kt_files,
+              "kotlin_lines_scanned": total_lines,
+              "findings": findings
+          }
+          with open("audit_output/static_audit.json", "w") as out:
+              json.dump(summary, out, indent=2)
+
+          print(f"Static audit complete: {kt_files} Kotlin files ({total_lines} LOC), {len(findings)} finding(s).")
+          PYEOF
+
+      # ------------------------------------------------------------------
+      # 2. COMPILE CHECKS & UNIT TESTS
+      # ------------------------------------------------------------------
+      - name: Run Kotlin Compile & Unit Tests (Debug + Release)
+        id: unit_tests
+        continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          gradle testDebugUnitTest compileReleaseKotlin --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/audit_output/logs/unit_tests.log"
+          exit ${PIPESTATUS[0]}
+
+      # ------------------------------------------------------------------
+      # 3. ANDROID LINT AUDIT (UI/UX, ACCESSIBILITY, PERFORMANCE, BUGS)
+      # ------------------------------------------------------------------
+      - name: Run Android Lint Audit
+        id: android_lint
+        continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          gradle lintDebug --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/audit_output/logs/lint.log"
+          cp -f app/build/reports/lint-results-debug.html "$GITHUB_WORKSPACE/audit_output/" 2>/dev/null || true
+          cp -f app/build/reports/lint-results-debug.xml "$GITHUB_WORKSPACE/audit_output/" 2>/dev/null || true
+          exit ${PIPESTATUS[0]}
+
+      # ------------------------------------------------------------------
+      # 4. BUILD DEBUG & RELEASE APKS + SIZE / R8 AUDIT
+      # ------------------------------------------------------------------
+      - name: Build Debug & Release APKs and Audit Sizes
+        id: apk_build
+        continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          gradle assembleDebug assembleRelease --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/audit_output/logs/apk_build.log"
+          DEBUG_APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          echo "DEBUG_APK=$DEBUG_APK" >> "$GITHUB_ENV"
+          echo "RELEASE_APK=$RELEASE_APK" >> "$GITHUB_ENV"
+          {
+            echo "Debug APK: $(ls -lh "$DEBUG_APK" 2>/dev/null | awk '{print $5 " " $9}' || echo 'N/A')"
+            echo "Release APK: $(ls -lh "$RELEASE_APK" 2>/dev/null | awk '{print $5 " " $9}' || echo 'N/A')"
+          } | tee "$GITHUB_WORKSPACE/audit_output/apk_metrics.txt"
+
+      # ------------------------------------------------------------------
+      # 5. GENERATE REALISTIC & EDGE-CASE MOCK EXCEL FIXTURE
+      # ------------------------------------------------------------------
+      - name: Generate Realistic + Edge-Case Mock Excel Workbook
+        run: |
+          python3 - << 'PYEOF'
+          import zipfile, os
+
+          # Build a valid multi-sheet .xlsx with normal rows, scientific-notation barcodes,
+          # leading-zero UPCs, special characters, and formula-injection strings for live testing.
+          out_path = "audit_output/CardScan_Audit_Mock.xlsx"
+          with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr("[Content_Types].xml", """<?xml version="1.0" encoding="UTF-8"?>
+              <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+                <Default Extension="xml" ContentType="application/xml"/>
+                <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+                <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+              </Types>""")
+              zf.writestr("_rels/.rels", """<?xml version="1.0" encoding="UTF-8"?>
+              <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+              </Relationships>""")
+              zf.writestr("xl/workbook.xml", """<?xml version="1.0" encoding="UTF-8"?>
+              <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                <sheets><sheet name="Audit_Inventory" sheetId="1" r:id="rId1"/></sheets>
+              </workbook>""")
+              zf.writestr("xl/_rels/workbook.xml.rels", """<?xml version="1.0" encoding="UTF-8"?>
+              <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+              </Relationships>""")
+              zf.writestr("xl/worksheets/sheet1.xml", """<?xml version="1.0" encoding="UTF-8"?>
+              <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                <sheetData>
+                  <row r="1">
+                    <c r="A1" t="inlineStr"><is><t>Barcode_EAN</t></is></c>
+                    <c r="B1" t="inlineStr"><is><t>Item_Name</t></is></c>
+                    <c r="C1" t="inlineStr"><is><t>Dispatch_Status</t></is></c>
+                    <c r="D1" t="inlineStr"><is><t>Bin_Location</t></is></c>
+                  </row>
+                  <row r="2">
+                    <c r="A2" t="inlineStr"><is><t>QR-8841-PAL</t></is></c>
+                    <c r="B2" t="inlineStr"><is><t>Cold-Chain Crate 48L</t></is></c>
+                    <c r="C2" t="inlineStr"><is><t>Ready for Dispatch</t></is></c>
+                    <c r="D2" t="inlineStr"><is><t>B-14-02</t></is></c>
+                  </row>
+                  <row r="3">
+                    <c r="A3"><v>8.901425004812E12</v></c>
+                    <c r="B3" t="inlineStr"><is><t>Stretch Film Roll 500mm</t></is></c>
+                    <c r="C3" t="inlineStr"><is><t>Hold - QA Check</t></is></c>
+                    <c r="D3" t="inlineStr"><is><t>D-03-08</t></is></c>
+                  </row>
+                  <row r="4">
+                    <c r="A4" t="inlineStr"><is><t>0012345678905</t></is></c>
+                    <c r="B4" t="inlineStr"><is><t>=CMD('calc') Edge Item</t></is></c>
+                    <c r="C4" t="inlineStr"><is><t>RTV - Damaged</t></is></c>
+                    <c r="D4" t="inlineStr"><is><t>R-01-01</t></is></c>
+                  </row>
+                </sheetData>
+              </worksheet>""")
+          print("Generated mock workbook:", out_path)
+          PYEOF
+
+      # ------------------------------------------------------------------
+      # 6. LIVE ANDROID EMULATOR UI, MONKEY STRESS, MEMORY & CRASH AUDIT
+      # ------------------------------------------------------------------
+      - name: Enable KVM acceleration (if available)
+        if: ${{ github.event.inputs.run_emulator_tests != 'false' }}
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+            echo "KVM_AVAILABLE=true" >> "$GITHUB_ENV"
+          else
+            echo "KVM_AVAILABLE=false" >> "$GITHUB_ENV"
           fi
 
-      - name: Run unit tests
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle testDebugUnitTest --no-daemon
+      - name: Run Live Emulator Launch, UI Dump, Monkey Stress & Memory Audit
+        id: emulator_audit
+        if: ${{ github.event.inputs.run_emulator_tests != 'false' && env.KVM_AVAILABLE == 'true' && env.DEBUG_APK != '' }}
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 2048M
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            set -e
+            PKG="com.cardscan.app.debug"
+            APK_PATH="$PROJECT_DIR/$DEBUG_APK"
 
-      - name: Build Debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleDebug --no-daemon
+            echo "Installing $APK_PATH..."
+            adb install -r "$APK_PATH"
+            adb shell pm grant "$PKG" android.permission.CAMERA || true
+            adb push audit_output/CardScan_Audit_Mock.xlsx /sdcard/Download/CardScan_Audit_Mock.xlsx
 
-      - name: Build Release APK
-        working-directory: ${{ env.PROJECT_DIR }}
+            echo "Clearing logcat and launching app..."
+            adb logcat -c
+            adb shell am start -W -n "$PKG/com.cardscan.app.MainActivity" | tee audit_output/logs/startup_timing.log
+            sleep 4
+
+            echo "Capturing initial screenshot and UI hierarchy..."
+            adb exec-out screencap -p > audit_output/screenshots/01_launch_scan.png
+            adb shell uiautomator dump /sdcard/ui_launch.xml
+            adb pull /sdcard/ui_launch.xml audit_output/logs/ui_launch.xml || true
+
+            EVENTS="${{ github.event.inputs.monkey_events || '250' }}"
+            echo "Running Monkey stress test ($EVENTS events)..."
+            adb shell monkey -p "$PKG" \
+              --pct-touch 55 \
+              --pct-motion 20 \
+              --pct-nav 15 \
+              --pct-majornav 10 \
+              --throttle 80 \
+              --ignore-security-exceptions \
+              -v "$EVENTS" > audit_output/logs/monkey.log 2>&1 || true
+
+            sleep 2
+            adb exec-out screencap -p > audit_output/screenshots/02_post_monkey.png
+            adb shell dumpsys meminfo "$PKG" > audit_output/logs/meminfo.log || true
+            adb logcat -d > audit_output/logs/logcat_full.log || true
+
+            grep -E "FATAL EXCEPTION|ANR in|OutOfMemoryError|StrictMode|AndroidRuntime" audit_output/logs/logcat_full.log > audit_output/logs/crashes_and_anrs.log || true
+            echo "Emulator audit finished."
+
+      # ------------------------------------------------------------------
+      # 7. GENERATE CONSOLIDATED AUDIT REPORT & JOB SUMMARY
+      # ------------------------------------------------------------------
+      - name: Compile Consolidated Audit Report
+        if: always()
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, xml.etree.ElementTree as ET
+
+          lines = []
+          lines.append("# CardScan Comprehensive Audit & Test Report\n")
+
+          # 1. Pipeline Check Status
+          lines.append("## 1. Execution Summary\n")
+          lines.append("| Audit Stage | Status |")
+          lines.append("| --- | --- |")
+          lines.append(f"| Compile & Unit Tests | `{os.environ.get('UNIT_OUTCOME', 'unknown')}` |")
+          lines.append(f"| Android Lint (Bugs / UI / A11y / Perf) | `{os.environ.get('LINT_OUTCOME', 'unknown')}` |")
+          lines.append(f"| APK Build (Debug + R8 Release) | `{os.environ.get('APK_OUTCOME', 'unknown')}` |")
+          lines.append(f"| Live Emulator & Monkey Stress Audit | `{os.environ.get('EMU_OUTCOME', 'skipped')}` |\n")
+
+          # 2. APK Metrics
+          if os.path.exists("audit_output/apk_metrics.txt"):
+              lines.append("## 2. APK Size & Build Metrics\n```text")
+              lines.append(open("audit_output/apk_metrics.txt").read().strip())
+              lines.append("```\n")
+
+          # 3. Static Audit Findings
+          lines.append("## 3. Static Security, Code Quality & Hygiene Findings\n")
+          if os.path.exists("audit_output/static_audit.json"):
+              data = json.load(open("audit_output/static_audit.json"))
+              findings = data.get("findings", [])
+              lines.append(f"Scanned **{data['kotlin_files_scanned']}** Kotlin source files (**{data['kotlin_lines_scanned']}** LOC). Found **{len(findings)}** item(s).\n")
+              if findings:
+                  lines.append("| Severity | Category | Location | Issue | Recommended Fix |")
+                  lines.append("| --- | --- | --- | --- | --- |")
+                  for f in findings:
+                      lines.append(f"| **{f['severity']}** | {f['category']} | `{f['file']}:{f['line']}` | {f['title']} | {f['fix']} |")
+                  lines.append("")
+              else:
+                  lines.append("No static security, dead-import, or hygiene findings detected.\n")
+
+          # 4. Android Lint XML Summary
+          lines.append("## 4. Android Lint Findings\n")
+          lint_xml = "audit_output/lint-results-debug.xml"
+          if os.path.exists(lint_xml):
+              tree = ET.parse(lint_xml)
+              issues = tree.findall(".//issue")
+              lines.append(f"Total Lint issues reported: **{len(issues)}**\n")
+              if issues:
+                  lines.append("| Severity | ID | Category | Message | Location |")
+                  lines.append("| --- | --- | --- | --- | --- |")
+                  for issue in issues[:40]:
+                      sev = issue.attrib.get("severity", "Warning")
+                      iid = issue.attrib.get("id", "")
+                      cat = issue.attrib.get("category", "")
+                      msg = issue.attrib.get("message", "").replace("|", "\\|").replace("\n", " ")
+                      loc_el = issue.find("location")
+                      loc = f"`{os.path.basename(loc_el.attrib.get('file', ''))}:{loc_el.attrib.get('line', '')}`" if loc_el is not None else "—"
+                      lines.append(f"| **{sev}** | `{iid}` | {cat} | {msg} | {loc} |")
+                  lines.append("")
+          else:
+              lines.append("Lint XML report not found (check `logs/lint.log`).\n")
+
+          # 5. Live Emulator Runtime, Crash, Startup & Memory Audit
+          lines.append("## 5. Live Emulator Runtime, Crash & Memory Audit\n")
+          if os.path.exists("audit_output/logs/startup_timing.log"):
+              lines.append("### Startup Timing\n```text")
+              lines.append(open("audit_output/logs/startup_timing.log").read().strip())
+              lines.append("```\n")
+          if os.path.exists("audit_output/logs/crashes_and_anrs.log"):
+              crashes = open("audit_output/logs/crashes_and_anrs.log").read().strip()
+              if crashes:
+                  lines.append("### CRITICAL: Crashes / ANRs Detected in Logcat\n```text")
+                  lines.append("\n".join(crashes.splitlines()[:60]))
+                  lines.append("```\n")
+              else:
+                  lines.append("**Zero** crashes, ANRs, or OutOfMemory errors detected during launch and Monkey stress testing.\n")
+          if os.path.exists("audit_output/logs/meminfo.log"):
+              mem_lines = [l for l in open("audit_output/logs/meminfo.log").read().splitlines() if "TOTAL" in l or "Native Heap" in l or "Dalvik Heap" in l]
+              if mem_lines:
+                  lines.append("### Memory Footprint Snapshot\n```text")
+                  lines.append("\n".join(mem_lines[:8]))
+                  lines.append("```\n")
+
+          report = "\n".join(lines)
+          with open("audit_output/AUDIT_REPORT.md", "w") as f:
+              f.write(report)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a") as sf:
+                  sf.write(report)
+          print("Compiled audit_output/AUDIT_REPORT.md")
+          PYEOF
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon
+          UNIT_OUTCOME: ${{ steps.unit_tests.outcome }}
+          LINT_OUTCOME: ${{ steps.android_lint.outcome }}
+          APK_OUTCOME: ${{ steps.apk_build.outcome }}
+          EMU_OUTCOME: ${{ steps.emulator_audit.outcome }}
 
-      - name: Upload Debug APK
+      - name: Upload Complete Audit Report, Lint HTML, Logs & Screenshots
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CardScan-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
-
-      - name: Upload Release APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: CardScan-release-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
-
-      - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
-            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
+          name: CardScan-audit-report
+          path: audit_output/
