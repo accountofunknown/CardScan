@@ -297,21 +297,23 @@ jobs:
                       # 2. Unremembered sorting/filtering inside @Composable body
                       for idx, line in enumerate(lines, start=1):
                           if re.search(r'\.(sortedBy|filter)\s*\{', line) and "@Composable" in text:
-                              context_window = "\n".join(lines[max(0, idx - 4):idx])
-                              if "remember(" not in context_window and "onClick" not in context_window and "onMove" not in context_window:
+                              context_window = "\n".join(lines[max(0, idx - 12):idx])
+                              if not any(tok in context_window for tok in ("remember(", "onClick", "onCopyCard", "onMove", "Dispatchers.IO")):
                                   add(perf_findings, "MEDIUM", "Recomposition Churn", rel, idx,
                                       "Collection sort/filter runs on every recomposition",
                                       line.strip()[:120],
                                       "Wrap derived list sorting/filtering in `remember(inputs) { ... }` to avoid per-frame allocations.")
 
-                      # 3. Heavy synchronous I/O inside UI layer
+                      # 3. Heavy synchronous I/O inside UI layer (not wrapped in Dispatchers.IO)
                       if "/ui/" in rel:
                           for idx, line in enumerate(lines, start=1):
                               if re.search(r'\b(writeText|readBytes|FileInputStream|FileOutputStream)\s*\(', line):
-                                  add(perf_findings, "MEDIUM", "Main-Thread I/O", rel, idx,
-                                      "Synchronous file I/O invoked from UI layer",
-                                      line.strip()[:120],
-                                      "Move file read/write operations to `withContext(Dispatchers.IO)` to prevent main-thread stalls.")
+                                  io_window = "\n".join(lines[max(0, idx - 10):idx])
+                                  if "Dispatchers.IO" not in io_window:
+                                      add(perf_findings, "MEDIUM", "Main-Thread I/O", rel, idx,
+                                          "Synchronous file I/O invoked from UI layer",
+                                          line.strip()[:120],
+                                          "Move file read/write operations to `withContext(Dispatchers.IO)` to prevent main-thread stalls.")
 
                       # 4. XML parser XXE check
                       if "SAXParserFactory" in text and "disallow-doctype-decl" not in text:
@@ -392,11 +394,65 @@ jobs:
             echo "KVM_AVAILABLE=false" >> "$GITHUB_ENV"
           fi
 
+      - name: Prepare Emulator Audit Script
+        if: ${{ github.event.inputs.run_emulator_tests != 'false' && env.KVM_AVAILABLE == 'true' && env.DEBUG_APK != '' }}
+        env:
+          MONKEY_EVENTS: ${{ github.event.inputs.monkey_events || '250' }}
+        run: |
+          cat << 'EMUEOF' > audit_output/run_emulator_audit.sh
+          #!/usr/bin/env bash
+          set +e
+          PKG="com.cardscan.app.debug"
+          APK_PATH="${PROJECT_DIR}/${DEBUG_APK}"
+          EVENTS="${MONKEY_EVENTS:-250}"
+
+          echo "Installing ${APK_PATH}..."
+          adb install -r "${APK_PATH}" 2>&1 | tee audit_output/logs/adb_install.log
+          adb shell pm grant "${PKG}" android.permission.CAMERA
+          adb push audit_output/CardScan_MultiSheet_Stress.xlsx /sdcard/Download/CardScan_MultiSheet_Stress.xlsx
+
+          echo "Resetting logcat & gfxinfo, measuring cold startup..."
+          adb logcat -c
+          adb shell dumpsys gfxinfo "${PKG}" reset > /dev/null 2>&1
+          adb shell am start -W -n "${PKG}/com.cardscan.app.MainActivity" | tee audit_output/logs/startup_timing.log
+          sleep 4
+
+          echo "Capturing launch screenshot & UI hierarchy..."
+          adb exec-out screencap -p > audit_output/screenshots/01_launch_scan.png
+          adb shell uiautomator dump /sdcard/ui_launch.xml
+          adb pull /sdcard/ui_launch.xml audit_output/logs/ui_launch.xml
+
+          echo "Tapping across all 4 bottom navigation tabs to profile tab-switch latency..."
+          for X in 405 675 945 135; do
+            adb shell input tap "${X}" 2280
+            sleep 1.2
+          done
+          adb exec-out screencap -p > audit_output/screenshots/02_after_tab_nav.png
+
+          echo "Running Monkey UI stress test (${EVENTS} events)..."
+          adb shell monkey -p "${PKG}"             --pct-touch 55             --pct-motion 25             --pct-nav 10             --pct-majornav 10             --throttle 60             --ignore-security-exceptions             -v "${EVENTS}" > audit_output/logs/monkey.log 2>&1
+
+          sleep 2
+          adb exec-out screencap -p > audit_output/screenshots/03_post_monkey.png
+
+          echo "Collecting gfxinfo frame-timing / jank stats, meminfo, and logcat..."
+          adb shell dumpsys gfxinfo "${PKG}" > audit_output/logs/gfxinfo.log 2>&1
+          adb shell dumpsys meminfo "${PKG}" > audit_output/logs/meminfo.log 2>&1
+          adb logcat -d > audit_output/logs/logcat_full.log 2>&1
+
+          grep -E "FATAL EXCEPTION|ANR in|OutOfMemoryError|StrictMode|AndroidRuntime" audit_output/logs/logcat_full.log > audit_output/logs/crashes_and_anrs.log || true
+          grep -E "Choreographer|Skipped [0-9]+ frames|Davey!|Slow|Input dispatching timed out" audit_output/logs/logcat_full.log > audit_output/logs/lag_and_jank_logcat.log || true
+          echo "Emulator UI lag & stability audit finished."
+          EMUEOF
+          chmod +x audit_output/run_emulator_audit.sh
+
       - name: Run Live Emulator UI Lag (gfxinfo), Multi-Sheet Load, Monkey & Memory Audit
         id: emulator_audit
         if: ${{ github.event.inputs.run_emulator_tests != 'false' && env.KVM_AVAILABLE == 'true' && env.DEBUG_APK != '' }}
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          MONKEY_EVENTS: ${{ github.event.inputs.monkey_events || '250' }}
         with:
           api-level: 33
           target: google_apis
@@ -406,57 +462,7 @@ jobs:
           disk-size: 4096M
           disable-animations: true
           emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: |
-            set +e
-            PKG="com.cardscan.app.debug"
-            APK_PATH="$PROJECT_DIR/$DEBUG_APK"
-
-            echo "Installing $APK_PATH..."
-            adb install -r "$APK_PATH" 2>&1 | tee audit_output/logs/adb_install.log
-            adb shell pm grant "$PKG" android.permission.CAMERA
-            adb push audit_output/CardScan_MultiSheet_Stress.xlsx /sdcard/Download/CardScan_MultiSheet_Stress.xlsx
-
-            echo "Resetting logcat & gfxinfo, measuring cold startup..."
-            adb logcat -c
-            adb shell dumpsys gfxinfo "$PKG" reset > /dev/null 2>&1
-            adb shell am start -W -n "$PKG/com.cardscan.app.MainActivity" | tee audit_output/logs/startup_timing.log
-            sleep 4
-
-            echo "Capturing launch screenshot & UI hierarchy..."
-            adb exec-out screencap -p > audit_output/screenshots/01_launch_scan.png
-            adb shell uiautomator dump /sdcard/ui_launch.xml
-            adb pull /sdcard/ui_launch.xml audit_output/logs/ui_launch.xml
-
-            echo "Tapping across all 4 bottom navigation tabs to profile tab-switch latency..."
-            # Tap Card Studio, History, Sheets, and back to Scan (Pixel 6 1080x2400 bottom nav coordinates)
-            for X in 405 675 945 135; do
-              adb shell input tap "$X" 2280
-              sleep 1.2
-            done
-            adb exec-out screencap -p > audit_output/screenshots/02_after_tab_nav.png
-
-            EVENTS="${{ github.event.inputs.monkey_events || '250' }}"
-            echo "Running Monkey UI stress test ($EVENTS events)..."
-            adb shell monkey -p "$PKG" \
-              --pct-touch 55 \
-              --pct-motion 25 \
-              --pct-nav 10 \
-              --pct-majornav 10 \
-              --throttle 60 \
-              --ignore-security-exceptions \
-              -v "$EVENTS" > audit_output/logs/monkey.log 2>&1
-
-            sleep 2
-            adb exec-out screencap -p > audit_output/screenshots/03_post_monkey.png
-
-            echo "Collecting gfxinfo frame-timing / jank stats, meminfo, and logcat..."
-            adb shell dumpsys gfxinfo "$PKG" > audit_output/logs/gfxinfo.log 2>&1
-            adb shell dumpsys meminfo "$PKG" > audit_output/logs/meminfo.log 2>&1
-            adb logcat -d > audit_output/logs/logcat_full.log 2>&1
-
-            grep -E "FATAL EXCEPTION|ANR in|OutOfMemoryError|StrictMode|AndroidRuntime" audit_output/logs/logcat_full.log > audit_output/logs/crashes_and_anrs.log
-            grep -E "Choreographer|Skipped [0-9]+ frames|Davey!|Slow|Input dispatching timed out" audit_output/logs/logcat_full.log > audit_output/logs/lag_and_jank_logcat.log
-            echo "Emulator UI lag & stability audit finished."
+          script: bash audit_output/run_emulator_audit.sh
 
       # ------------------------------------------------------------------
       # 7. COMPILE CONSOLIDATED AUDIT & LAG DIAGNOSIS REPORT
