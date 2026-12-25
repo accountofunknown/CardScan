@@ -440,8 +440,15 @@ jobs:
           adb shell dumpsys meminfo "${PKG}" > audit_output/logs/meminfo.log 2>&1
           adb logcat -d > audit_output/logs/logcat_full.log 2>&1
 
-          grep -E "FATAL EXCEPTION|ANR in|OutOfMemoryError|StrictMode|AndroidRuntime" audit_output/logs/logcat_full.log > audit_output/logs/crashes_and_anrs.log || true
-          grep -E "Choreographer|Skipped [0-9]+ frames|Davey!|Slow|Input dispatching timed out" audit_output/logs/logcat_full.log > audit_output/logs/lag_and_jank_logcat.log || true
+          APP_PID=$(adb shell pidof "${PKG}" 2>/dev/null | tr -d '\r' | awk '{print $1}')
+          echo "Detected CardScan PID: ${APP_PID:-unknown}"
+          if [ -n "${APP_PID}" ]; then
+            grep -E " ${APP_PID} |${PKG}" audit_output/logs/logcat_full.log | grep -E "FATAL EXCEPTION|ANR in|OutOfMemoryError|StrictMode|AndroidRuntime" > audit_output/logs/crashes_and_anrs.log || true
+            grep -E " ${APP_PID} |${PKG}" audit_output/logs/logcat_full.log | grep -E "Choreographer|Skipped [0-9]+ frames|Davey!|Slow|Input dispatching timed out" > audit_output/logs/lag_and_jank_logcat.log || true
+          else
+            grep -E "${PKG}" audit_output/logs/logcat_full.log | grep -E "FATAL EXCEPTION|ANR in|OutOfMemoryError|StrictMode|AndroidRuntime" > audit_output/logs/crashes_and_anrs.log || true
+            grep -E "${PKG}" audit_output/logs/logcat_full.log | grep -E "Choreographer|Skipped [0-9]+ frames|Davey!|Slow|Input dispatching timed out" > audit_output/logs/lag_and_jank_logcat.log || true
+          fi
           echo "Emulator UI lag & stability audit finished."
           EMUEOF
           chmod +x audit_output/run_emulator_audit.sh
