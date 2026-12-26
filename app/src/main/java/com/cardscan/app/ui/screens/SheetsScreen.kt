@@ -64,7 +64,7 @@ fun SheetsScreen(
     selectedWorkbook: WorkbookSummary?,
     worksheets: List<WorksheetInfo>,
     isImporting: Boolean,
-    isReindexing: Boolean = false,
+    isReindexing: Boolean,
     onImportUri: (android.net.Uri) -> Unit,
     onSelectWorkbook: (Long) -> Unit,
     onDeleteWorkbook: (Long) -> Unit,

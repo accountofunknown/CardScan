@@ -81,7 +81,7 @@ private val ViewportControlSurface = Color(0xFF232C27)
 fun CameraScannerViewport(
     isScanning: Boolean,
     continuousMode: Boolean,
-    highContrastReticle: Boolean = true,
+    highContrastReticle: Boolean,
     torchEnabled: Boolean,
     zoomLevel: Float,
     onToggleScanning: () -> Unit,

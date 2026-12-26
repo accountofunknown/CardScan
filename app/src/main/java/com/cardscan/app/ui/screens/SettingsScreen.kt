@@ -35,9 +35,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,7 +86,8 @@ fun SettingsScreen(
     var showResetTemplatesDialog by remember { mutableStateOf(false) }
 
     val totalRows = remember(workbooks) { workbooks.sumOf { it.totalRows } }
-    val dbSizeLabel by produceState(initialValue = "Calculating…", workbooks.size, totalRows, scanLogCount) {
+    var dbSizeLabel by remember { mutableStateOf("Calculating…") }
+    LaunchedEffect(workbooks.size, totalRows, scanLogCount) {
         val bytes = withContext(Dispatchers.IO) {
             runCatching {
                 val base = context.getDatabasePath("cardscan.db")
@@ -95,7 +96,7 @@ fun SettingsScreen(
                 listOf(base, wal, shm).sumOf { f -> if (f.exists()) f.length() else 0L }
             }.getOrDefault(0L)
         }
-        value = when {
+        dbSizeLabel = when {
             bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024f * 1024f))
             bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024f)
             else -> "$bytes B"

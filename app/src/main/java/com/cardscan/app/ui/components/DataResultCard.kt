@@ -625,10 +625,10 @@ private fun SpecCellBox(
 fun NotFoundResultCard(
     scannedCode: String,
     searchedSheets: List<String>,
+    modifier: Modifier = Modifier,
     scannedAt: Long = System.currentTimeMillis(),
     onRetryScan: (() -> Unit)? = null,
     onKeyColumns: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val formattedTime = remember(scannedAt) {
