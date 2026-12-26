@@ -19,6 +19,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   comprehensive-audit:
     name: Full Audit (Multi-Sheet Mock, UI Lag/Jank, Static, Lint, Unit & Emulator)
@@ -322,21 +326,111 @@ jobs:
                               "DOCTYPE declarations are not disabled on XML parser.",
                               "Disable disallow-doctype-decl and external-general-entities.")
 
+                              # 5. Locale-sensitive String.format() without explicit Locale
+                      for idx, line in enumerate(lines, start=1):
+                          if "String.format(" in line and "Locale." not in line:
+                              add(findings, "LOW", "Localization", rel, idx,
+                                  "String.format() called without explicit Locale",
+                                  line.strip()[:120],
+                                  "Pass Locale.US or Locale.getDefault() to avoid Android Lint DefaultLocale warnings.")
+
+                      # 6. Deprecated non-AutoMirrored Material icons
+                      for idx, line in enumerate(lines, start=1):
+                          m_icon = re.search(r'Icons\.(Default|Filled|Outlined|Rounded)\.(ArrowBack|VolumeUp|VolumeOff)\b', line)
+                          if m_icon:
+                              add(findings, "LOW", "UI/UX Deprecation", rel, idx,
+                                  f"Deprecated non-AutoMirrored icon: {m_icon.group(0)}",
+                                  line.strip()[:120],
+                                  "Switch to Icons.AutoMirrored.Rounded.* for RTL support and clean builds.")
+
                   for idx, line in enumerate(lines, start=1):
                       for sev, cat, pat, title, fix in security_patterns:
                           if re.search(pat, line):
                               add(findings, sev, cat, rel, idx, title, line.strip()[:120], fix)
+
+          # --- v2.0.0 READINESS CHECKS (R8 Enum Guards, Settings, BackHandler, Light/Dark Theme) ---
+          v2_checks = []
+
+          def find_rel_file(filename):
+              for r, _, fs in os.walk(src_root):
+                  if filename in fs:
+                      return os.path.join(r, filename)
+              return None
+
+          # Check A: R8 keep rules for AppThemeMode & domain enums
+          proguard_path = os.path.join(project_dir, "app", "proguard-rules.pro")
+          if os.path.exists(proguard_path):
+              pg_text = open(proguard_path, encoding="utf-8", errors="replace").read()
+              has_theme_enum = "AppThemeMode" in pg_text
+              has_domain_keep = "com.cardscan.app.domain." in pg_text
+              if has_theme_enum and has_domain_keep:
+                  v2_checks.append({"check": "R8 Enum Keep Rules (AppThemeMode & domain.**)", "status": "PASS", "detail": "Both AppThemeMode and com.cardscan.app.domain.** keep rules present in app/proguard-rules.pro."})
+              else:
+                  missing = []
+                  if not has_theme_enum:
+                      missing.append("AppThemeMode")
+                  if not has_domain_keep:
+                      missing.append("com.cardscan.app.domain.**")
+                  detail = f"Missing R8 keep rule(s) in app/proguard-rules.pro: {', '.join(missing)}"
+                  v2_checks.append({"check": "R8 Enum Keep Rules (AppThemeMode & domain.**)", "status": "FAIL", "detail": detail})
+                  add(findings, "HIGH", "R8 / Release Safety", "app/proguard-rules.pro", 1,
+                      "Missing R8 keep rule for persisted/domain enum(s)",
+                      detail,
+                      "Keep com.cardscan.app.data.prefs.AppThemeMode and com.cardscan.app.domain.** enums so valueOf() / values() survive R8 minification.")
+          else:
+              v2_checks.append({"check": "R8 Enum Keep Rules (AppThemeMode & domain.**)", "status": "FAIL", "detail": "app/proguard-rules.pro not found."})
+              add(findings, "HIGH", "R8 / Release Safety", "app/proguard-rules.pro", 1,
+                  "proguard-rules.pro missing",
+                  "Expected app/proguard-rules.pro for release minification guards.",
+                  "Add app/proguard-rules.pro with AppThemeMode and domain enum keep rules.")
+
+          # Check B: Settings screen, AppPreferences & BackHandler wiring
+          settings_file = find_rel_file("SettingsScreen.kt")
+          prefs_file = find_rel_file("AppPreferences.kt")
+          root_file = find_rel_file("CardScanRoot.kt")
+          root_has_back = False
+          if root_file:
+              root_has_back = "BackHandler" in open(root_file, encoding="utf-8", errors="replace").read()
+          if settings_file and prefs_file and root_has_back:
+              v2_checks.append({"check": "Settings & About Screen + BackHandler", "status": "PASS", "detail": "SettingsScreen.kt, AppPreferences.kt, and CardScanRoot BackHandler verified."})
+          else:
+              missing_parts = [name for name, ok in [("SettingsScreen.kt", bool(settings_file)), ("AppPreferences.kt", bool(prefs_file)), ("CardScanRoot BackHandler", root_has_back)] if not ok]
+              detail = f"Missing v2.0.0 Settings wiring: {', '.join(missing_parts)}"
+              v2_checks.append({"check": "Settings & About Screen + BackHandler", "status": "FAIL", "detail": detail})
+              add(findings, "MEDIUM", "Navigation", "CardScanRoot.kt", 1,
+                  "Incomplete Settings screen or BackHandler wiring",
+                  detail,
+                  "Ensure SettingsScreen.kt, AppPreferences.kt, and BackHandler(onBack = viewModel::closeSettings) are present.")
+
+          # Check C: Dual Light + Night Ops Dark Theme
+          theme_file = find_rel_file("Theme.kt")
+          if theme_file:
+              theme_text = open(theme_file, encoding="utf-8", errors="replace").read()
+              has_dual = all(tok in theme_text for tok in ("CardScanLightColorScheme", "CardScanDarkColorScheme", "AppThemeMode"))
+              if has_dual:
+                  v2_checks.append({"check": "Industrial Emerald Light + Night Ops Dark Theme", "status": "PASS", "detail": "Theme.kt defines Light/Dark color schemes and AppThemeMode switching."})
+              else:
+                  detail = "Theme.kt is missing CardScanLightColorScheme, CardScanDarkColorScheme, or AppThemeMode."
+                  v2_checks.append({"check": "Industrial Emerald Light + Night Ops Dark Theme", "status": "FAIL", "detail": detail})
+                  add(findings, "MEDIUM", "UI/UX Theme", os.path.relpath(theme_file, project_dir), 1,
+                      "Incomplete Light/Dark theme configuration",
+                      detail,
+                      "Wire CardScanLightColorScheme, CardScanDarkColorScheme, and AppThemeMode in Theme.kt.")
+          else:
+              v2_checks.append({"check": "Industrial Emerald Light + Night Ops Dark Theme", "status": "FAIL", "detail": "Theme.kt not found."})
 
           summary = {
               "kotlin_files_scanned": kt_files,
               "kotlin_lines_scanned": total_lines,
               "findings": findings,
               "perf_findings": perf_findings,
+              "v2_checks": v2_checks,
           }
           with open("audit_output/static_audit.json", "w") as out:
               json.dump(summary, out, indent=2)
 
-          print(f"Static audit complete: {kt_files} Kotlin files ({total_lines} LOC), {len(findings)} security/hygiene finding(s), {len(perf_findings)} UI lag/perf finding(s).")
+          v2_passed = sum(1 for c in v2_checks if c["status"] == "PASS")
+          print(f"Static audit complete: {kt_files} Kotlin files ({total_lines} LOC), {len(findings)} security/hygiene finding(s), {len(perf_findings)} UI lag/perf finding(s), v2.0.0 checks {v2_passed}/{len(v2_checks)} PASS.")
           PYEOF
 
       # ------------------------------------------------------------------
@@ -417,23 +511,80 @@ jobs:
           adb shell am start -W -n "${PKG}/com.cardscan.app.MainActivity" | tee audit_output/logs/startup_timing.log
           sleep 4
 
+          find_node_center() {
+            python3 - "$1" "$2" "$3" << 'NODEPY'
+          import re, sys, xml.etree.ElementTree as ET
+          xml_path, attr, target = sys.argv[1], sys.argv[2], sys.argv[3]
+          try:
+              root = ET.parse(xml_path).getroot()
+              for node in root.iter("node"):
+                  if node.attrib.get(attr, "") == target:
+                      m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+                      if m:
+                          x1, y1, x2, y2 = map(int, m.groups())
+                          print(f"{(x1 + x2) // 2} {(y1 + y2) // 2}")
+                          sys.exit(0)
+          except Exception:
+              pass
+          sys.exit(1)
+          NODEPY
+          }
+
+          : > audit_output/logs/v2_ui_checks.log
+
           echo "Capturing launch screenshot & UI hierarchy..."
           adb exec-out screencap -p > audit_output/screenshots/01_launch_scan.png
           adb shell uiautomator dump /sdcard/ui_launch.xml
           adb pull /sdcard/ui_launch.xml audit_output/logs/ui_launch.xml
+
+          echo "Testing v2.0.0 Settings & Night Ops Dark Mode toggle..."
+          SETTINGS_COORDS=$(find_node_center audit_output/logs/ui_launch.xml "content-desc" "Open settings" || true)
+          if [ -n "${SETTINGS_COORDS}" ]; then
+            adb shell input tap ${SETTINGS_COORDS}
+            sleep 1.5
+            adb exec-out screencap -p > audit_output/screenshots/02_settings_light.png
+            adb shell uiautomator dump /sdcard/ui_settings.xml
+            adb pull /sdcard/ui_settings.xml audit_output/logs/ui_settings.xml
+            echo "SETTINGS_OPENED=PASS (${SETTINGS_COORDS})" >> audit_output/logs/v2_ui_checks.log
+
+            DARK_COORDS=$(find_node_center audit_output/logs/ui_settings.xml "text" "Dark" || true)
+            if [ -n "${DARK_COORDS}" ]; then
+              adb shell input tap ${DARK_COORDS}
+              sleep 1.5
+              adb exec-out screencap -p > audit_output/screenshots/03_settings_dark.png
+              echo "DARK_MODE_TOGGLE=PASS (${DARK_COORDS})" >> audit_output/logs/v2_ui_checks.log
+            else
+              echo "DARK_MODE_TOGGLE=NOT_FOUND" >> audit_output/logs/v2_ui_checks.log
+            fi
+
+            adb shell input keyevent 4
+            sleep 1.5
+            adb exec-out screencap -p > audit_output/screenshots/04_scan_dark.png
+            adb shell uiautomator dump /sdcard/ui_after_back.xml
+            adb pull /sdcard/ui_after_back.xml audit_output/logs/ui_after_back.xml
+            if find_node_center audit_output/logs/ui_after_back.xml "content-desc" "Open settings" > /dev/null 2>&1; then
+              echo "BACK_HANDLER_RETURN=PASS (returned cleanly to Scan screen in Dark Mode)" >> audit_output/logs/v2_ui_checks.log
+            else
+              echo "BACK_HANDLER_RETURN=WARN (Open settings button not detected after KEYCODE_BACK)" >> audit_output/logs/v2_ui_checks.log
+            fi
+          else
+            echo "SETTINGS_OPENED=NOT_FOUND" >> audit_output/logs/v2_ui_checks.log
+            echo "DARK_MODE_TOGGLE=SKIPPED" >> audit_output/logs/v2_ui_checks.log
+            echo "BACK_HANDLER_RETURN=SKIPPED" >> audit_output/logs/v2_ui_checks.log
+          fi
 
           echo "Tapping across all 4 bottom navigation tabs to profile tab-switch latency..."
           for X in 405 675 945 135; do
             adb shell input tap "${X}" 2280
             sleep 1.2
           done
-          adb exec-out screencap -p > audit_output/screenshots/02_after_tab_nav.png
+          adb exec-out screencap -p > audit_output/screenshots/05_after_tab_nav.png
 
           echo "Running Monkey UI stress test (${EVENTS} events)..."
           adb shell monkey -p "${PKG}"             --pct-touch 55             --pct-motion 25             --pct-nav 10             --pct-majornav 10             --throttle 60             --ignore-security-exceptions             -v "${EVENTS}" > audit_output/logs/monkey.log 2>&1
 
           sleep 2
-          adb exec-out screencap -p > audit_output/screenshots/03_post_monkey.png
+          adb exec-out screencap -p > audit_output/screenshots/06_post_monkey.png
 
           echo "Collecting gfxinfo frame-timing / jank stats, meminfo, and logcat..."
           adb shell dumpsys gfxinfo "${PKG}" > audit_output/logs/gfxinfo.log 2>&1
@@ -492,6 +643,24 @@ jobs:
           lines.append(f"| Android Lint (Bugs / UI / A11y / Perf) | `{os.environ.get('LINT_OUTCOME', 'unknown')}` |")
           lines.append(f"| APK Build (Debug + R8 Release) | `{os.environ.get('APK_OUTCOME', 'unknown')}` |")
           lines.append(f"| Live Emulator UI Lag (gfxinfo) & Monkey Audit | `{os.environ.get('EMU_OUTCOME', 'skipped')}` |\n")
+
+          # 1b. v2.0.0 Readiness Checks (Settings, Dark Mode & R8 Enum Guards)
+          if os.path.exists("audit_output/static_audit.json"):
+              v2_checks = json.load(open("audit_output/static_audit.json")).get("v2_checks", [])
+              if v2_checks:
+                  lines.append("## 1b. v2.0.0 Readiness Checks (Settings, Dark Mode & R8 Guards)\n")
+                  lines.append("| Check | Status | Detail |")
+                  lines.append("| --- | --- | --- |")
+                  for c in v2_checks:
+                      lines.append(f"| {c['check']} | **{c['status']}** | {c['detail']} |")
+                  lines.append("")
+
+          if os.path.exists("audit_output/logs/v2_ui_checks.log"):
+              v2_ui = open("audit_output/logs/v2_ui_checks.log").read().strip()
+              if v2_ui:
+                  lines.append("### Live Emulator v2.0.0 UI Verification (Settings, Night Ops Dark Mode & BackHandler)\n```text")
+                  lines.append(v2_ui)
+                  lines.append("```\n")
 
           # 2. APK Metrics
           if os.path.exists("audit_output/apk_metrics.txt"):
@@ -623,3 +792,4 @@ jobs:
         with:
           name: CardScan-audit-report
           path: audit_output/
+          retention-days: 30
