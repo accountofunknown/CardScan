@@ -23,12 +23,58 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unzip CardScan-Android.zip and commit files to main
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || github.event_name == 'workflow_dispatch'
+        run: |
+          if [ -f "CardScan-Android.zip" ]; then
+            echo "Found CardScan-Android.zip — extracting into repository root..."
+            rm -rf _tmp_extract
+            mkdir -p _tmp_extract
+            unzip -oq CardScan-Android.zip -d _tmp_extract
+
+            INNER_SETTINGS=$(find _tmp_extract -maxdepth 3 -name "settings.gradle.kts" -print -quit)
+            if [ -z "$INNER_SETTINGS" ]; then
+              echo "::error::CardScan-Android.zip does not contain settings.gradle.kts."
+              rm -rf _tmp_extract
+              exit 1
+            fi
+
+            SRC_DIR=$(dirname "$INNER_SETTINGS")
+            echo "Syncing extracted project from $SRC_DIR into repository root (preserving .github)..."
+            rm -rf "$SRC_DIR/.github"
+
+            rsync -a --delete \
+              --exclude='.git' \
+              --exclude='.github' \
+              --exclude='_tmp_extract' \
+              --exclude='CardScan-Android.zip' \
+              "$SRC_DIR/" ./
+
+            rm -rf _tmp_extract CardScan-Android.zip
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: extract CardScan-Android.zip into ${GITHUB_REF_NAME} [skip ci]"
+              git push origin "HEAD:${GITHUB_REF_NAME}"
+              echo "Committed and pushed extracted project files to ${GITHUB_REF_NAME}."
+            else
+              echo "No file changes detected after extraction."
+            fi
+          else
+            echo "No CardScan-Android.zip present — building existing source files in branch."
+          fi
 
       - name: Locate Gradle project root
         run: |
           if [ ! -f "settings.gradle.kts" ] && [ ! -f "CardScan/settings.gradle.kts" ] && [ -f "CardScan-Android.zip" ]; then
-            echo "Found CardScan-Android.zip — extracting..."
-            unzip -o CardScan-Android.zip -d .
+            echo "Found CardScan-Android.zip — extracting for build..."
+            unzip -oq CardScan-Android.zip -d .
           fi
 
           SETTINGS_PATH=$(find . -maxdepth 3 -name "settings.gradle.kts" -print -quit)
