@@ -793,3 +793,16 @@ jobs:
           name: CardScan-audit-report
           path: audit_output/
           retention-days: 30
+
+      - name: Enforce Audit Quality Gates
+        if: always()
+        env:
+          UNIT_OUTCOME: ${{ steps.unit_tests.outcome }}
+          LINT_OUTCOME: ${{ steps.android_lint.outcome }}
+          APK_OUTCOME: ${{ steps.apk_build.outcome }}
+        run: |
+          if [ "$UNIT_OUTCOME" != "success" ] || [ "$LINT_OUTCOME" != "success" ] || [ "$APK_OUTCOME" != "success" ]; then
+            echo "::error::Audit quality gate failed (unit_tests=$UNIT_OUTCOME, android_lint=$LINT_OUTCOME, apk_build=$APK_OUTCOME). Inspect CardScan-audit-report artifact."
+            exit 1
+          fi
+          echo "All audit quality gates passed."
