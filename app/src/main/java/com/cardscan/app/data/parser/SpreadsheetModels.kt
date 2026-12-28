@@ -7,6 +7,7 @@ data class ParsedSheet(
     val headers: List<String>,
     val rows: List<ParsedRow>,
     val suggestedKeyColumns: Set<String>,
+    val lossyScientificKeyCount: Int = 0,
 )
 
 data class ParsedRow(
@@ -17,6 +18,16 @@ data class ParsedRow(
 data class ParsedWorkbook(
     val fileName: String,
     val sheets: List<ParsedSheet>,
+) {
+    val totalLossyScientificKeys: Int
+        get() = sheets.sumOf { it.lossyScientificKeyCount }
+}
+
+data class ImportResult(
+    val workbookId: Long,
+    val totalRows: Int,
+    val sheetCount: Int,
+    val lossyScientificKeyCount: Int = 0,
 )
 
 object ColumnDetector {

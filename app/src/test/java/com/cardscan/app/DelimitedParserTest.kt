@@ -27,12 +27,33 @@ class DelimitedParserTest {
     }
 
     @Test
+    fun preservesDecimalPricesAndVersionsVerbatimInCsvDisplayCells() {
+        val csv = "Barcode,Price,Version,Tax\n8901234567890,12.00,1.0,0.00\n"
+        val wb = parser.parse("prices.csv", ByteArrayInputStream(csv.toByteArray(StandardCharsets.UTF_8)))
+        val row = wb.sheets.first().rows.first().values
+        assertEquals("12.00", row["Price"])
+        assertEquals("1.0", row["Version"])
+        assertEquals("0.00", row["Tax"])
+    }
+
+    @Test
+    fun flagsLossyScientificBarcodesInKeyColumnsWithoutExpanding() {
+        val csv = "Barcode,Item Name\n8.90143E+12,Truncated EAN Item\n8.901425004812E12,Full Precision EAN\n"
+        val wb = parser.parse("exported.csv", ByteArrayInputStream(csv.toByteArray(StandardCharsets.UTF_8)))
+        val sheet = wb.sheets.first()
+        assertEquals(1, sheet.lossyScientificKeyCount)
+        assertEquals(1, wb.totalLossyScientificKeys)
+        assertEquals("8.90143E+12", sheet.rows[0].values["Barcode"])
+    }
+
+    @Test
     fun autoDetectsSemicolonDelimitedCsv() {
         val csv = "Barcode;Product_Name;Price\n8901234567890;Espresso Beans;14.50\n"
         val wb = parser.parse("eu_stock.csv", ByteArrayInputStream(csv.toByteArray(StandardCharsets.UTF_8)))
         val sheet = wb.sheets.first()
         assertEquals(listOf("Barcode", "Product_Name", "Price"), sheet.headers)
         assertEquals("Espresso Beans", sheet.rows.first().values["Product_Name"])
+        assertEquals("14.50", sheet.rows.first().values["Price"])
     }
 
     @Test

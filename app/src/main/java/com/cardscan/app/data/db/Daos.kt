@@ -26,6 +26,9 @@ interface WorkbookDao {
     @Query("UPDATE workbooks SET isSelected = 1 WHERE id = :workbookId")
     suspend fun selectWorkbook(workbookId: Long)
 
+    @Query("UPDATE workbooks SET totalRows = :totalRows WHERE id = :workbookId")
+    suspend fun updateTotalRows(workbookId: Long, totalRows: Int)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertWorkbook(workbook: WorkbookEntity): Long
 

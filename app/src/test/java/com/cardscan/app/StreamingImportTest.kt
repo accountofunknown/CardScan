@@ -116,4 +116,56 @@ class StreamingImportTest {
         }
         return baos.toByteArray()
     }
+
+    @Test
+    fun streamsCsvIncrementallyBeforeEofAndPreservesDecimals() {
+        val sb = StringBuilder("Barcode_EAN,Price,Version\n")
+        for (i in 1..4000) {
+            sb.append("EAN-$i,12.00,1.0\n")
+        }
+        val bytes = sb.toString().toByteArray(StandardCharsets.UTF_8)
+        var reachedEof = false
+        val trackingStream = object : java.io.InputStream() {
+            private var pos = 0
+            override fun read(): Int {
+                if (pos >= bytes.size) {
+                    reachedEof = true
+                    return -1
+                }
+                return bytes[pos++].toInt() and 0xFF
+            }
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos >= bytes.size) {
+                    reachedEof = true
+                    return -1
+                }
+                val count = minOf(len, bytes.size - pos)
+                System.arraycopy(bytes, pos, b, off, count)
+                pos += count
+                return count
+            }
+        }
+
+        var firstChunkBeforeEof = false
+        var firstChunkPrice = ""
+        var totalRows = 0
+
+        DelimitedParser().parseStreaming(
+            fileName = "streaming_prices.csv",
+            inputStream = trackingStream,
+            chunkSize = 500,
+            onSheetMeta = { _, _, _ -> },
+            onRowChunk = { _, chunk ->
+                if (totalRows == 0) {
+                    firstChunkBeforeEof = !reachedEof
+                    firstChunkPrice = chunk.first().values["Price"].orEmpty()
+                }
+                totalRows += chunk.size
+            },
+        )
+
+        assertTrue("First chunk must be emitted before input stream hits EOF", firstChunkBeforeEof)
+        assertEquals("12.00", firstChunkPrice)
+        assertEquals(4000, totalRows)
+    }
 }

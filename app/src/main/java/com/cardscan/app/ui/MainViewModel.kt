@@ -14,6 +14,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.cardscan.app.data.prefs.AppPreferences
 import com.cardscan.app.data.prefs.AppThemeMode
+import com.cardscan.app.data.parser.ImportResult
 import com.cardscan.app.data.repository.CardScanRepository
 import com.cardscan.app.domain.CardTemplate
 import com.cardscan.app.domain.DefaultTemplateBuilder
@@ -306,15 +307,19 @@ class MainViewModel(
         repository.importSpreadsheet(context, uri)
     }
 
-    private fun runImport(action: suspend () -> Unit) {
+    private fun runImport(action: suspend () -> ImportResult) {
         if (_isImporting.value) return
         viewModelScope.launch {
             _isImporting.value = true
             try {
-                action()
+                val result = action()
                 _studioSheetName.value = null
                 _lookupResult.value = ScanLookupResult.Idle
-                _statusBanner.value = "Spreadsheet imported and indexed offline."
+                _statusBanner.value = if (result.lossyScientificKeyCount > 0) {
+                    "Imported ${result.totalRows} rows — warning: ${result.lossyScientificKeyCount} truncated scientific barcode(s) (e.g. 8.90E+12) skipped from index. Format barcode columns as Text before exporting."
+                } else {
+                    "Spreadsheet imported and indexed offline."
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (err: Exception) {

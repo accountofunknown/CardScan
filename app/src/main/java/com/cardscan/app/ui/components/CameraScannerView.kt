@@ -119,9 +119,11 @@ fun CameraScannerViewport(
             if (isScanning) {
                 LiveCameraPreview(
                     onCameraBound = { boundCamera = it },
-                    onBarcodeRaw = { rawValue ->
-                        if (cooldownTracker.shouldAccept(rawValue)) {
-                            latestOnBarcodeDetected(rawValue)
+                    onFrameBarcodes = { visibleCodes ->
+                        val accepted = cooldownTracker.onFrameObserved(visibleCodes)
+                        val firstAccepted = accepted.firstOrNull()
+                        if (firstAccepted != null) {
+                            latestOnBarcodeDetected(firstAccepted)
                             if (!latestContinuous) {
                                 latestOnToggleScanning()
                             }
@@ -132,6 +134,7 @@ fun CameraScannerViewport(
             } else {
                 DisposableEffect(Unit) {
                     boundCamera = null
+                    cooldownTracker.reset()
                     onDispose { }
                 }
             }
@@ -320,11 +323,11 @@ fun CameraScannerViewport(
 @Composable
 private fun LiveCameraPreview(
     onCameraBound: (Camera) -> Unit,
-    onBarcodeRaw: (String) -> Unit,
+    onFrameBarcodes: (Set<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    val latestOnBarcodeRaw by rememberUpdatedState(onBarcodeRaw)
+    val latestOnFrameBarcodes by rememberUpdatedState(onFrameBarcodes)
     val latestOnCameraBound by rememberUpdatedState(onCameraBound)
 
     val executor = remember { Executors.newSingleThreadExecutor() }
@@ -403,10 +406,8 @@ private fun LiveCameraPreview(
                             scanner.process(inputImage)
                                 .addOnSuccessListener { barcodes ->
                                     if (!isDisposed.get()) {
-                                        val code = barcodes.firstNotNullOfOrNull { it.rawValue?.takeIf(String::isNotBlank) }
-                                        if (code != null) {
-                                            latestOnBarcodeRaw(code)
-                                        }
+                                        val visibleCodes = barcodes.mapNotNull { it.rawValue?.takeIf(String::isNotBlank) }.toSet()
+                                        latestOnFrameBarcodes(visibleCodes)
                                     }
                                 }
                                 .addOnCompleteListener {

@@ -10,13 +10,16 @@ import com.cardscan.app.data.db.ScanLogEntity
 import com.cardscan.app.data.db.SheetRowEntity
 import com.cardscan.app.data.db.WorkbookEntity
 import com.cardscan.app.data.db.WorksheetEntity
-import com.cardscan.app.data.parser.ParsedWorkbook
+import com.cardscan.app.data.parser.ImportResult
+import com.cardscan.app.data.parser.ParsedRow
 import com.cardscan.app.data.parser.SpreadsheetImporter
 import com.cardscan.app.domain.BarcodeNormalizer
 import com.cardscan.app.domain.CardDensity
 import com.cardscan.app.domain.CardTemplate
 import com.cardscan.app.domain.DefaultTemplateBuilder
+import com.cardscan.app.domain.LookupMatcher
 import com.cardscan.app.domain.MatchedRow
+import com.cardscan.app.domain.ReimportConfigResolver
 import com.cardscan.app.domain.ScanLogRecord
 import com.cardscan.app.domain.ScanLookupResult
 import com.cardscan.app.domain.SlotRole
@@ -24,12 +27,16 @@ import com.cardscan.app.domain.TemplateMigrator
 import com.cardscan.app.domain.WorkbookSummary
 import com.cardscan.app.domain.WorksheetInfo
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -41,6 +48,19 @@ class CardScanRepository(
     private val importer: SpreadsheetImporter = SpreadsheetImporter(),
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private sealed interface StreamEvent {
+        data class SheetMeta(
+            val sheetName: String,
+            val headers: List<String>,
+            val suggestedKeys: Set<String>,
+        ) : StreamEvent
+
+        data class RowChunk(
+            val sheetName: String,
+            val rows: List<ParsedRow>,
+        ) : StreamEvent
+    }
 
     fun observeWorkbooks(): Flow<List<WorkbookSummary>> = combine(
         db.workbookDao().observeWorkbooks(),
@@ -101,163 +121,247 @@ class CardScanRepository(
             }
         }.flowOn(Dispatchers.Default)
 
-    suspend fun importSpreadsheet(context: Context, uri: Uri): Long = withContext(Dispatchers.IO) {
-        val parsed = importer.importUri(context, uri)
-        persistParsedWorkbook(parsed)
+    suspend fun importSpreadsheet(context: Context, uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+        val fileName = importer.resolveUriFileName(context, uri)
+        persistStreamingWorkbook(fileName) { onSheetMeta, onRowChunk ->
+            importer.streamUri(context, uri, chunkSize = 500, onSheetMeta = onSheetMeta, onRowChunk = onRowChunk)
+        }
     }
 
-    suspend fun importLocalFile(file: File): Long = withContext(Dispatchers.IO) {
-        val parsed = importer.importFile(file)
-        persistParsedWorkbook(parsed)
+    suspend fun importLocalFile(file: File): ImportResult = withContext(Dispatchers.IO) {
+        persistStreamingWorkbook(file.name) { onSheetMeta, onRowChunk ->
+            importer.streamFile(file, chunkSize = 500, onSheetMeta = onSheetMeta, onRowChunk = onRowChunk)
+        }
     }
 
-    private suspend fun persistParsedWorkbook(parsed: ParsedWorkbook): Long {
-        require(parsed.sheets.isNotEmpty()) { "No non-empty worksheets found in ${parsed.fileName}." }
-
-        val now = System.currentTimeMillis()
-        val totalRows = parsed.sheets.sumOf { it.rows.size }
-
-        return db.withTransaction {
-            // Snapshot custom templates if re-importing an updated version of the same workbook
-            val previousWorkbook = db.workbookDao().getWorkbookByFileName(parsed.fileName)
-            val previousTemplatesBySheet = if (previousWorkbook != null) {
-                parsed.sheets.associate { sheet ->
-                    val existing = db.cardTemplateDao().getTemplatesForSheet(previousWorkbook.id, sheet.name)
-                        .mapNotNull { entity ->
-                            runCatching {
-                                json.decodeFromString<CardTemplate>(entity.configJson) to entity.isSelected
-                            }.getOrNull()
+    private suspend fun persistStreamingWorkbook(
+        fileName: String,
+        streamProducer: (
+            onSheetMeta: (String, List<String>, Set<String>) -> Unit,
+            onRowChunk: (String, List<ParsedRow>) -> Unit,
+        ) -> Unit,
+    ): ImportResult = coroutineScope {
+        val channel = Channel<StreamEvent>(capacity = 2)
+        val producerJob = launch(Dispatchers.IO) {
+            try {
+                streamProducer(
+                    { sheetName, headers, suggestedKeys ->
+                        val event = StreamEvent.SheetMeta(sheetName, headers, suggestedKeys)
+                        if (!channel.trySend(event).isSuccess) {
+                            runBlocking { channel.send(event) }
                         }
-                    sheet.name to existing
+                    },
+                    { sheetName, chunk ->
+                        val event = StreamEvent.RowChunk(sheetName, chunk)
+                        if (!channel.trySend(event).isSuccess) {
+                            runBlocking { channel.send(event) }
+                        }
+                    },
+                )
+                channel.close()
+            } catch (t: Throwable) {
+                channel.close(t)
+            }
+        }
+
+        try {
+            val now = System.currentTimeMillis()
+            val result = db.withTransaction {
+                // Snapshot custom templates, key columns, and active sheet flags when re-importing same filename
+                val previousWorkbook = db.workbookDao().getWorkbookByFileName(fileName)
+                val previousWorksheetsBySheet = if (previousWorkbook != null) {
+                    db.worksheetDao().getWorksheets(previousWorkbook.id).associateBy { it.sheetName }
+                } else {
+                    emptyMap()
                 }
-            } else {
-                emptyMap()
-            }
-            if (previousWorkbook != null) {
-                db.workbookDao().deleteWorkbook(previousWorkbook.id)
-            }
-
-            db.workbookDao().clearSelection()
-            val workbookId = db.workbookDao().insertWorkbook(
-                WorkbookEntity(
-                    fileName = parsed.fileName,
-                    importedAt = now,
-                    totalRows = totalRows,
-                    isSelected = true,
-                )
-            )
-
-            val worksheetEntities = parsed.sheets.map { sheet ->
-                WorksheetEntity(
-                    workbookId = workbookId,
-                    sheetName = sheet.name,
-                    headersJson = json.encodeToString(sheet.headers),
-                    keyColumnsJson = json.encodeToString(sheet.suggestedKeyColumns.toList()),
-                    isActive = true,
-                    rowCount = sheet.rows.size,
-                    sampleRowJson = json.encodeToString(sheet.rows.firstOrNull()?.values ?: emptyMap()),
-                )
-            }
-            db.worksheetDao().insertWorksheets(worksheetEntities)
-
-            val ctx = currentCoroutineContext()
-            for (sheet in parsed.sheets) {
-                sheet.rows.chunked(500).forEach { chunk ->
-                    ctx.ensureActive()
-                    val rowEntities = chunk.map { row ->
-                        SheetRowEntity(
-                            workbookId = workbookId,
-                            sheetName = sheet.name,
-                            rowNumber = row.rowNumber,
-                            valuesJson = json.encodeToString(row.values),
-                        )
+                val previousTemplatesBySheet = if (previousWorkbook != null) {
+                    previousWorksheetsBySheet.keys.associateWith { sheetName ->
+                        db.cardTemplateDao().getTemplatesForSheet(previousWorkbook.id, sheetName)
+                            .mapNotNull { entity ->
+                                runCatching {
+                                    json.decodeFromString<CardTemplate>(entity.configJson) to entity.isSelected
+                                }.getOrNull()
+                            }
                     }
-                    val insertedIds = db.sheetRowDao().insertRows(rowEntities)
-                    val indexEntries = mutableListOf<BarcodeIndexEntity>()
-                    val seenKeys = HashSet<Pair<Long, String>>()
-                    chunk.forEachIndexed { idx, row ->
-                        val rowId = insertedIds[idx]
-                        for (keyCol in sheet.suggestedKeyColumns) {
-                            val rawVal = row.values[keyCol]
-                            for (candidate in BarcodeNormalizer.lookupCandidates(rawVal)) {
-                                if (seenKeys.add(rowId to candidate)) {
-                                    indexEntries.add(
-                                        BarcodeIndexEntity(
-                                            workbookId = workbookId,
-                                            sheetName = sheet.name,
-                                            rowId = rowId,
-                                            normalizedKey = candidate,
-                                        )
-                                    )
+                } else {
+                    emptyMap()
+                }
+                if (previousWorkbook != null) {
+                    db.workbookDao().deleteWorkbook(previousWorkbook.id)
+                }
+
+                db.workbookDao().clearSelection()
+                val workbookId = db.workbookDao().insertWorkbook(
+                    WorkbookEntity(
+                        fileName = fileName,
+                        importedAt = now,
+                        totalRows = 0,
+                        isSelected = true,
+                    )
+                )
+
+                val ctx = currentCoroutineContext()
+                val sheetHeaders = LinkedHashMap<String, List<String>>()
+                val sheetEffectiveKeys = LinkedHashMap<String, Set<String>>()
+                val sheetActiveFlags = LinkedHashMap<String, Boolean>()
+                val sheetRowCounts = LinkedHashMap<String, Int>()
+                val sheetSampleRows = LinkedHashMap<String, Map<String, String>>()
+                var totalRows = 0
+                var lossyScientificKeys = 0
+
+                for (event in channel) {
+                    ctx.ensureActive()
+                    when (event) {
+                        is StreamEvent.SheetMeta -> {
+                            val prevSheet = previousWorksheetsBySheet[event.sheetName]
+                            val resolved = ReimportConfigResolver.resolve(
+                                previousKeyColumns = prevSheet?.let { decodeList(it.keyColumnsJson).toSet() },
+                                previousIsActive = prevSheet?.isActive,
+                                newHeaders = event.headers,
+                                suggestedKeyColumns = event.suggestedKeys,
+                            )
+                            sheetHeaders[event.sheetName] = event.headers
+                            sheetEffectiveKeys[event.sheetName] = resolved.keyColumns
+                            sheetActiveFlags[event.sheetName] = resolved.isActive
+                            sheetRowCounts[event.sheetName] = 0
+                        }
+                        is StreamEvent.RowChunk -> {
+                            val keys = sheetEffectiveKeys[event.sheetName].orEmpty()
+                            if (event.rows.isNotEmpty() && !sheetSampleRows.containsKey(event.sheetName)) {
+                                sheetSampleRows[event.sheetName] = event.rows.first().values
+                            }
+                            val rowEntities = event.rows.map { row ->
+                                SheetRowEntity(
+                                    workbookId = workbookId,
+                                    sheetName = event.sheetName,
+                                    rowNumber = row.rowNumber,
+                                    valuesJson = json.encodeToString(row.values),
+                                )
+                            }
+                            val insertedIds = db.sheetRowDao().insertRows(rowEntities)
+                            val indexEntries = mutableListOf<BarcodeIndexEntity>()
+                            val seenKeys = HashSet<Pair<Long, String>>()
+                            event.rows.forEachIndexed { idx, row ->
+                                val rowId = insertedIds[idx]
+                                for (keyCol in keys) {
+                                    val rawVal = row.values[keyCol]
+                                    if (BarcodeNormalizer.isLossyScientificNotation(rawVal)) {
+                                        lossyScientificKeys++
+                                        continue
+                                    }
+                                    for (candidate in BarcodeNormalizer.lookupCandidates(rawVal)) {
+                                        if (seenKeys.add(rowId to candidate)) {
+                                            indexEntries.add(
+                                                BarcodeIndexEntity(
+                                                    workbookId = workbookId,
+                                                    sheetName = event.sheetName,
+                                                    rowId = rowId,
+                                                    normalizedKey = candidate,
+                                                )
+                                            )
+                                        }
+                                    }
                                 }
                             }
+                            if (indexEntries.isNotEmpty()) {
+                                db.sheetRowDao().insertBarcodeIndexes(indexEntries)
+                            }
+                            sheetRowCounts[event.sheetName] = (sheetRowCounts[event.sheetName] ?: 0) + event.rows.size
+                            totalRows += event.rows.size
                         }
-                    }
-                    if (indexEntries.isNotEmpty()) {
-                        db.sheetRowDao().insertBarcodeIndexes(indexEntries)
                     }
                 }
 
-                val migratedTemplates = previousTemplatesBySheet[sheet.name].orEmpty()
-                if (migratedTemplates.isNotEmpty()) {
-                    migratedTemplates.forEachIndexed { idx, (oldTemplate, wasSelected) ->
-                        val migrated = TemplateMigrator.migrateTemplateForUpdatedColumns(
-                            existing = oldTemplate,
-                            newId = UUID.randomUUID().toString(),
-                            newWorkbookId = workbookId,
-                            newColumns = sheet.headers,
+                require(sheetHeaders.isNotEmpty()) { "No non-empty worksheets found in $fileName." }
+
+                val worksheetEntities = sheetHeaders.map { (sheetName, headers) ->
+                    WorksheetEntity(
+                        workbookId = workbookId,
+                        sheetName = sheetName,
+                        headersJson = json.encodeToString(headers),
+                        keyColumnsJson = json.encodeToString(sheetEffectiveKeys[sheetName].orEmpty().toList()),
+                        isActive = sheetActiveFlags[sheetName] ?: true,
+                        rowCount = sheetRowCounts[sheetName] ?: 0,
+                        sampleRowJson = json.encodeToString(sheetSampleRows[sheetName] ?: emptyMap()),
+                    )
+                }
+                db.worksheetDao().insertWorksheets(worksheetEntities)
+                db.workbookDao().updateTotalRows(workbookId, totalRows)
+
+                for ((sheetName, headers) in sheetHeaders) {
+                    val effectiveKeys = sheetEffectiveKeys[sheetName].orEmpty()
+                    val migratedTemplates = previousTemplatesBySheet[sheetName].orEmpty()
+                    if (migratedTemplates.isNotEmpty()) {
+                        migratedTemplates.forEachIndexed { idx, (oldTemplate, wasSelected) ->
+                            val migrated = TemplateMigrator.migrateTemplateForUpdatedColumns(
+                                existing = oldTemplate,
+                                newId = UUID.randomUUID().toString(),
+                                newWorkbookId = workbookId,
+                                newColumns = headers,
+                            )
+                            db.cardTemplateDao().upsertTemplate(
+                                CardTemplateEntity(
+                                    id = migrated.id,
+                                    workbookId = workbookId,
+                                    sheetName = sheetName,
+                                    name = migrated.name,
+                                    isSelected = wasSelected || (idx == 0 && migratedTemplates.none { it.second }),
+                                    configJson = json.encodeToString(migrated),
+                                    updatedAt = now + (migratedTemplates.size - idx),
+                                )
+                            )
+                        }
+                    } else {
+                        val standardTemplate = DefaultTemplateBuilder.buildDefault(
+                            id = UUID.randomUUID().toString(),
+                            workbookId = workbookId,
+                            sheetName = sheetName,
+                            templateName = "Standard Card",
+                            columns = headers,
+                            keyColumns = effectiveKeys,
+                        )
+                        val compactTemplate = standardTemplate.copy(
+                            id = UUID.randomUUID().toString(),
+                            name = "Compact Label",
+                            density = CardDensity.COMPACT,
                         )
                         db.cardTemplateDao().upsertTemplate(
                             CardTemplateEntity(
-                                id = migrated.id,
+                                id = standardTemplate.id,
                                 workbookId = workbookId,
-                                sheetName = sheet.name,
-                                name = migrated.name,
-                                isSelected = wasSelected || (idx == 0 && migratedTemplates.none { it.second }),
-                                configJson = json.encodeToString(migrated),
-                                updatedAt = now + (migratedTemplates.size - idx),
+                                sheetName = sheetName,
+                                name = standardTemplate.name,
+                                isSelected = true,
+                                configJson = json.encodeToString(standardTemplate),
+                                updatedAt = now + 1,
+                            )
+                        )
+                        db.cardTemplateDao().upsertTemplate(
+                            CardTemplateEntity(
+                                id = compactTemplate.id,
+                                workbookId = workbookId,
+                                sheetName = sheetName,
+                                name = compactTemplate.name,
+                                isSelected = false,
+                                configJson = json.encodeToString(compactTemplate),
+                                updatedAt = now,
                             )
                         )
                     }
-                } else {
-                    val standardTemplate = DefaultTemplateBuilder.buildDefault(
-                        id = UUID.randomUUID().toString(),
-                        workbookId = workbookId,
-                        sheetName = sheet.name,
-                        templateName = "Standard Card",
-                        columns = sheet.headers,
-                        keyColumns = sheet.suggestedKeyColumns,
-                    )
-                    val compactTemplate = standardTemplate.copy(
-                        id = UUID.randomUUID().toString(),
-                        name = "Compact Label",
-                        density = CardDensity.COMPACT,
-                    )
-                    db.cardTemplateDao().upsertTemplate(
-                        CardTemplateEntity(
-                            id = standardTemplate.id,
-                            workbookId = workbookId,
-                            sheetName = sheet.name,
-                            name = standardTemplate.name,
-                            isSelected = true,
-                            configJson = json.encodeToString(standardTemplate),
-                            updatedAt = now + 1,
-                        )
-                    )
-                    db.cardTemplateDao().upsertTemplate(
-                        CardTemplateEntity(
-                            id = compactTemplate.id,
-                            workbookId = workbookId,
-                            sheetName = sheet.name,
-                            name = compactTemplate.name,
-                            isSelected = false,
-                            configJson = json.encodeToString(compactTemplate),
-                            updatedAt = now,
-                        )
-                    )
                 }
+
+                ImportResult(
+                    workbookId = workbookId,
+                    totalRows = totalRows,
+                    sheetCount = sheetHeaders.size,
+                    lossyScientificKeyCount = lossyScientificKeys,
+                )
             }
-            workbookId
+            producerJob.join()
+            result
+        } finally {
+            channel.cancel()
+            producerJob.cancel()
         }
     }
 
@@ -302,7 +406,7 @@ class CardScanRepository(
                     val values = decodeMap(row.valuesJson)
                     for (col in safeKeys) {
                         val raw = values[col]
-                        if (raw.isNullOrBlank()) continue
+                        if (raw.isNullOrBlank() || BarcodeNormalizer.isLossyScientificNotation(raw)) continue
                         for (candidate in BarcodeNormalizer.lookupCandidates(raw)) {
                             if (seenInPage.add(row.id to candidate)) {
                                 entries.add(
@@ -404,8 +508,15 @@ class CardScanRepository(
         val activeSheetNames = worksheets.filter { it.isActive }.map { it.sheetName }
             .ifEmpty { worksheets.map { it.sheetName } }
 
+        val exactKey = candidates.first()
+        val fallbackKeys = candidates.drop(1)
         val matchedRowIds = if (activeSheetNames.isNotEmpty()) {
-            db.sheetRowDao().findMatchingRowIds(workbook.id, activeSheetNames, candidates)
+            val exactIds = db.sheetRowDao().findMatchingRowIds(workbook.id, activeSheetNames, listOf(exactKey))
+            if (exactIds.isNotEmpty() || fallbackKeys.isEmpty()) {
+                exactIds
+            } else {
+                db.sheetRowDao().findMatchingRowIds(workbook.id, activeSheetNames, fallbackKeys)
+            }
         } else {
             emptyList()
         }
@@ -427,7 +538,8 @@ class CardScanRepository(
         }
 
         val sheetOrder = activeSheetNames.withIndex().associate { it.value to it.index }
-        val rows = db.sheetRowDao().getRowsByIds(matchedRowIds)
+        val keyColsBySheet = worksheets.associate { it.sheetName to decodeList(it.keyColumnsJson).toSet() }
+        val rawMatches = db.sheetRowDao().getRowsByIds(matchedRowIds)
             .map { entity ->
                 MatchedRow(
                     rowId = entity.id,
@@ -437,7 +549,12 @@ class CardScanRepository(
                     values = decodeMap(entity.valuesJson),
                 )
             }
-            .sortedWith(compareBy<MatchedRow>({ sheetOrder[it.sheetName] ?: Int.MAX_VALUE }, { it.rowNumber }))
+        val rows = LookupMatcher.prioritizeExactMatches(
+            exactCanonicalKey = exactKey,
+            candidates = rawMatches,
+            keyColumnsBySheet = keyColsBySheet,
+            sheetOrder = sheetOrder,
+        )
         val primary = rows.firstOrNull() ?: return@withContext ScanLookupResult.NotFound(cleaned, activeSheetNames, now)
 
         val templates = db.cardTemplateDao().getTemplatesForSheet(workbook.id, primary.sheetName)

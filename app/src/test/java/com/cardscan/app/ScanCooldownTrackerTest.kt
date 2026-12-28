@@ -34,6 +34,27 @@ class ScanCooldownTrackerTest {
     }
 
     @Test
+    fun locksBarcodeHeldContinuouslyInFramePastCooldownUntilRemoved() {
+        val tracker = ScanCooldownTracker(cooldownMs = 3_500L, absenceResetMs = 600L)
+        var acceptedCount = 0
+
+        // Hold barcode continuously in view for 15 seconds (125 frames @ 120ms)
+        for (frame in 0 until 125) {
+            val now = 1_000L + frame * 120L
+            acceptedCount += tracker.onFrameObserved(setOf("8901425004812"), now).size
+        }
+        assertEquals(1, acceptedCount)
+
+        // Brief 240ms flicker (empty frames < absenceResetMs) must NOT unlock it
+        assertEquals(emptyList<String>(), tracker.onFrameObserved(emptySet(), nowMs = 16_000L))
+        assertEquals(emptyList<String>(), tracker.onFrameObserved(setOf("8901425004812"), nowMs = 16_240L))
+
+        // Remove barcode from frame for >= 600ms, then bring it back -> accepted again!
+        assertEquals(emptyList<String>(), tracker.onFrameObserved(emptySet(), nowMs = 16_900L))
+        assertEquals(listOf("8901425004812"), tracker.onFrameObserved(setOf("8901425004812"), nowMs = 17_000L))
+    }
+
+    @Test
     fun ignoresBlankCodes() {
         val tracker = ScanCooldownTracker()
         assertFalse(tracker.shouldAccept("   ", nowMs = 1_000L))
