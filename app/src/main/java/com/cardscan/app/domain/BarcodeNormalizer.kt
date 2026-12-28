@@ -10,10 +10,10 @@ import java.util.Locale
 object BarcodeNormalizer {
 
     // Full scientific notation (safe for typed Excel numeric cells)
-    private val numericScientificRegex = Regex("^[+-]?\d+(\.\d+)?[eE][+-]?\d+$")
+    private val numericScientificRegex = Regex("""^[+-]?\d+(\.\d+)?[eE][+-]?\d+$""")
     // Strict Excel CSV scientific notation (requires decimal point & exponent >= 7 so codes like 12E4 stay untouched)
-    private val excelCsvScientificRegex = Regex("^[+-]?\d+\.\d+[eE]\+?(\d+)$")
-    private val trailingZeroDecimalRegex = Regex("^(\d+)\.0+$")
+    private val excelCsvScientificRegex = Regex("""^[+-]?\d+\.\d+[eE]\+?(\d+)$""")
+    private val trailingZeroDecimalRegex = Regex("""^(\d+)\.0+$""")
 
     /**
      * Cleans raw cell values from spreadsheets:

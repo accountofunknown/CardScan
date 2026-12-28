@@ -171,7 +171,7 @@ class XlsxParser {
         // Strip quoted literals and bracketed color/locale tokens like [$-409]
         val stripped = customCode
             .replace(Regex("\"[^\"]*\""), "")
-            .replace(Regex("\[[^\]]*\]"), "")
+            .replace(Regex("""\[[^\]]*\]"""), "")
             .lowercase(Locale.ROOT)
         return stripped.contains("yy") || stripped.contains("dd") ||
             (stripped.contains("m") && (stripped.contains("/") || stripped.contains("-")))

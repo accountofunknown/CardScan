@@ -263,28 +263,30 @@ fun CardStudioScreen(
     }
 
     if (showDeleteTemplateDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteTemplateDialog = false },
-            title = { Text("Delete Layout Preset?") },
-            text = { Text("Remove \"${currentDraft.name}\" from ${activeSheet.sheetName}? Your spreadsheet data will not be affected.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteTemplateDialog = false
-                        onDeleteTemplate(currentDraft.id)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError,
-                    ),
-                ) {
-                    Text("Delete")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteTemplateDialog = false }) { Text("Cancel") }
-            },
-        )
+        draft?.let { activeDraft ->
+            AlertDialog(
+                onDismissRequest = { showDeleteTemplateDialog = false },
+                title = { Text("Delete Layout Preset?") },
+                text = { Text("Remove \"${activeDraft.name}\" from ${activeSheet.sheetName}? Your spreadsheet data will not be affected.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showDeleteTemplateDialog = false
+                            onDeleteTemplate(activeDraft.id)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDeleteTemplateDialog = false }) { Text("Cancel") }
+                },
+            )
+        }
     }
 
     if (showRenameTemplateDialog) {
