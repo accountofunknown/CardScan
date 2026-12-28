@@ -31,7 +31,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Locate Gradle project root
         run: |
@@ -50,13 +50,13 @@ jobs:
           mkdir -p audit_output/screenshots audit_output/logs
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           gradle-version: '8.9'
 
@@ -537,6 +537,19 @@ jobs:
           adb shell uiautomator dump /sdcard/ui_launch.xml
           adb pull /sdcard/ui_launch.xml audit_output/logs/ui_launch.xml
 
+          echo "Auto-importing 4-sheet 4,300-row mock Excel workbook into Room (debug hook)..."
+          adb push audit_output/CardScan_MultiSheet_Stress.xlsx /data/local/tmp/CardScan_MultiSheet_Stress.xlsx > /dev/null 2>&1 || true
+          adb shell "run-as ${PKG} cp /data/local/tmp/CardScan_MultiSheet_Stress.xlsx files/CardScan_MultiSheet_Stress.xlsx" || true
+          adb shell am start -W -S -n "${PKG}/com.cardscan.app.MainActivity" --es com.cardscan.app.EXTRA_DEBUG_IMPORT_PATH "/data/user/0/${PKG}/files/CardScan_MultiSheet_Stress.xlsx" > /dev/null 2>&1 || true
+          sleep 6
+          adb exec-out screencap -p > audit_output/screenshots/01b_imported_multisheet.png
+          DB_BYTES=$(adb shell "run-as ${PKG} stat -c %s databases/cardscan.db 2>/dev/null || echo 0" | tr -d '\r\n ')
+          if [ "${DB_BYTES:-0}" -gt 100000 ] 2>/dev/null; then
+            echo "MULTISHEET_IMPORT=PASS (cardscan.db=${DB_BYTES} bytes)" >> audit_output/logs/v2_ui_checks.log
+          else
+            echo "MULTISHEET_IMPORT=WARN (cardscan.db=${DB_BYTES:-0} bytes)" >> audit_output/logs/v2_ui_checks.log
+          fi
+
           echo "Testing v2.0.0 Settings & Night Ops Dark Mode toggle..."
           SETTINGS_COORDS=$(find_node_center audit_output/logs/ui_launch.xml "content-desc" "Open settings" || true)
           if [ -n "${SETTINGS_COORDS}" ]; then
@@ -788,7 +801,7 @@ jobs:
 
       - name: Upload Complete Audit Report, Multi-Sheet Mock XLSX, Logs & Screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: CardScan-audit-report
           path: audit_output/
