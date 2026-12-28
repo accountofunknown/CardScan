@@ -171,7 +171,7 @@ private fun ImportOptionsDialog(
             ) {
                 if (request.hasFilenameConflict) {
                     Text(
-                        text = ""${request.fileName}" is already imported. Replace it (preserving your card templates and key columns) or keep both as separate workbooks?",
+                        text = "\"${request.fileName}\" is already imported. Replace it (preserving your card templates and key columns) or keep both as separate workbooks?",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
