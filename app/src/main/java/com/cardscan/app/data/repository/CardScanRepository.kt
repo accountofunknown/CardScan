@@ -117,7 +117,7 @@ class CardScanRepository(
         val now = System.currentTimeMillis()
         val totalRows = parsed.sheets.sumOf { it.rows.size }
 
-        db.withTransaction {
+        return db.withTransaction {
             // Snapshot custom templates if re-importing an updated version of the same workbook
             val previousWorkbook = db.workbookDao().getWorkbookByFileName(parsed.fileName)
             val previousTemplatesBySheet = if (previousWorkbook != null) {
