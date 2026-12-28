@@ -1,5 +1,7 @@
 package com.cardscan.app
 
+import com.cardscan.app.data.parser.FilenameCollisionResolver
+import com.cardscan.app.data.parser.HeaderRowDetector
 import com.cardscan.app.domain.LookupMatcher
 import com.cardscan.app.domain.MatchedRow
 import com.cardscan.app.domain.ReimportConfigResolver
@@ -29,7 +31,6 @@ class LookupMatcherTest {
         val keyCols = mapOf("Stock" to setOf("Barcode"))
         val order = mapOf("Stock" to 0)
 
-        // Scanning "123" must return Exact 123 Item first even though "00123" is on an earlier row
         val for123 = LookupMatcher.prioritizeExactMatches(
             exactCanonicalKey = "123",
             candidates = listOf(paddedRow, strippedRow),
@@ -39,7 +40,6 @@ class LookupMatcherTest {
         assertEquals(1, for123.size)
         assertEquals("Exact 123 Item", for123.first().values["Item"])
 
-        // Scanning "00123" must return Zero Padded Item first
         val for00123 = LookupMatcher.prioritizeExactMatches(
             exactCanonicalKey = "00123",
             candidates = listOf(strippedRow, paddedRow),
@@ -91,5 +91,40 @@ class LookupMatcherTest {
         )
         assertEquals(setOf("Barcode_EAN"), resolved.keyColumns)
         assertTrue(resolved.isActive)
+    }
+
+    @Test
+    fun detectsTitleBannerAboveRealHeaderRow() {
+        val withBanner = listOf(
+            listOf("Q4 Warehouse Stock Report"),
+            listOf("Barcode", "Item_Name", "Bin_Location", "Qty"),
+            listOf("8901234567890", "Crate 48L", "A-01", "12"),
+        )
+        assertEquals(2, HeaderRowDetector.suggestHeaderRow(withBanner))
+
+        val normalTable = listOf(
+            listOf("Barcode", "Item_Name", "Qty"),
+            listOf("8901234567890", "Crate 48L", "12"),
+        )
+        assertEquals(1, HeaderRowDetector.suggestHeaderRow(normalTable))
+    }
+
+    @Test
+    fun generatesUniqueFilenameWhenKeepingBothOnCollision() {
+        assertEquals(
+            "inventory.xlsx",
+            FilenameCollisionResolver.uniqueFileName("inventory.xlsx", emptySet()),
+        )
+        assertEquals(
+            "inventory (2).xlsx",
+            FilenameCollisionResolver.uniqueFileName("inventory.xlsx", setOf("inventory.xlsx")),
+        )
+        assertEquals(
+            "inventory (3).xlsx",
+            FilenameCollisionResolver.uniqueFileName(
+                "inventory.xlsx",
+                setOf("inventory.xlsx", "inventory (2).xlsx"),
+            ),
+        )
     }
 }

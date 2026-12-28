@@ -10,6 +10,8 @@ import com.cardscan.app.data.db.ScanLogEntity
 import com.cardscan.app.data.db.SheetRowEntity
 import com.cardscan.app.data.db.WorkbookEntity
 import com.cardscan.app.data.db.WorksheetEntity
+import com.cardscan.app.data.parser.FilenameCollisionResolver
+import com.cardscan.app.data.parser.ImportConflictStrategy
 import com.cardscan.app.data.parser.ImportResult
 import com.cardscan.app.data.parser.ParsedRow
 import com.cardscan.app.data.parser.SpreadsheetImporter
@@ -121,21 +123,51 @@ class CardScanRepository(
             }
         }.flowOn(Dispatchers.Default)
 
-    suspend fun importSpreadsheet(context: Context, uri: Uri): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun previewImportUri(context: Context, uri: Uri): Pair<String, List<List<String>>> =
+        importer.previewUri(context, uri)
+
+    suspend fun hasWorkbookWithFileName(fileName: String): Boolean = withContext(Dispatchers.IO) {
+        db.workbookDao().getWorkbookByFileName(fileName) != null
+    }
+
+    suspend fun importSpreadsheet(
+        context: Context,
+        uri: Uri,
+        conflictStrategy: ImportConflictStrategy = ImportConflictStrategy.REPLACE_EXISTING,
+        headerRowNumber: Int = 1,
+    ): ImportResult = withContext(Dispatchers.IO) {
         val fileName = importer.resolveUriFileName(context, uri)
-        persistStreamingWorkbook(fileName) { onSheetMeta, onRowChunk ->
-            importer.streamUri(context, uri, chunkSize = 500, onSheetMeta = onSheetMeta, onRowChunk = onRowChunk)
+        persistStreamingWorkbook(fileName, conflictStrategy) { onSheetMeta, onRowChunk ->
+            importer.streamUri(
+                context = context,
+                uri = uri,
+                chunkSize = 500,
+                headerRowNumber = headerRowNumber,
+                onSheetMeta = onSheetMeta,
+                onRowChunk = onRowChunk,
+            )
         }
     }
 
-    suspend fun importLocalFile(file: File): ImportResult = withContext(Dispatchers.IO) {
-        persistStreamingWorkbook(file.name) { onSheetMeta, onRowChunk ->
-            importer.streamFile(file, chunkSize = 500, onSheetMeta = onSheetMeta, onRowChunk = onRowChunk)
+    suspend fun importLocalFile(
+        file: File,
+        conflictStrategy: ImportConflictStrategy = ImportConflictStrategy.REPLACE_EXISTING,
+        headerRowNumber: Int = 1,
+    ): ImportResult = withContext(Dispatchers.IO) {
+        persistStreamingWorkbook(file.name, conflictStrategy) { onSheetMeta, onRowChunk ->
+            importer.streamFile(
+                file = file,
+                chunkSize = 500,
+                headerRowNumber = headerRowNumber,
+                onSheetMeta = onSheetMeta,
+                onRowChunk = onRowChunk,
+            )
         }
     }
 
     private suspend fun persistStreamingWorkbook(
         fileName: String,
+        conflictStrategy: ImportConflictStrategy = ImportConflictStrategy.REPLACE_EXISTING,
         streamProducer: (
             onSheetMeta: (String, List<String>, Set<String>) -> Unit,
             onRowChunk: (String, List<ParsedRow>) -> Unit,
@@ -167,8 +199,19 @@ class CardScanRepository(
         try {
             val now = System.currentTimeMillis()
             val result = db.withTransaction {
-                // Snapshot custom templates, key columns, and active sheet flags when re-importing same filename
-                val previousWorkbook = db.workbookDao().getWorkbookByFileName(fileName)
+                val effectiveFileName = if (conflictStrategy == ImportConflictStrategy.KEEP_BOTH) {
+                    val existingNames = db.workbookDao().getAllFileNames().toSet()
+                    FilenameCollisionResolver.uniqueFileName(fileName, existingNames)
+                } else {
+                    fileName
+                }
+
+                // Snapshot custom templates, key columns, and active sheet flags when replacing same filename
+                val previousWorkbook = if (conflictStrategy == ImportConflictStrategy.REPLACE_EXISTING) {
+                    db.workbookDao().getWorkbookByFileName(effectiveFileName)
+                } else {
+                    null
+                }
                 val previousWorksheetsBySheet = if (previousWorkbook != null) {
                     db.worksheetDao().getWorksheets(previousWorkbook.id).associateBy { it.sheetName }
                 } else {
@@ -193,7 +236,7 @@ class CardScanRepository(
                 db.workbookDao().clearSelection()
                 val workbookId = db.workbookDao().insertWorkbook(
                     WorkbookEntity(
-                        fileName = fileName,
+                        fileName = effectiveFileName,
                         importedAt = now,
                         totalRows = 0,
                         isSelected = true,
@@ -352,6 +395,7 @@ class CardScanRepository(
 
                 ImportResult(
                     workbookId = workbookId,
+                    fileName = effectiveFileName,
                     totalRows = totalRows,
                     sheetCount = sheetHeaders.size,
                     lossyScientificKeyCount = lossyScientificKeys,
@@ -394,39 +438,7 @@ class CardScanRepository(
             val ctx = currentCoroutineContext()
             ctx.ensureActive()
 
-            // 1. Stream sheet rows in 1,000-row pages so huge spreadsheets never spike heap memory
-            val entries = ArrayList<BarcodeIndexEntity>()
-            var lastRowId = 0L
-            while (true) {
-                ctx.ensureActive()
-                val page = db.sheetRowDao().getRowsForSheetPage(workbookId, sheetName, lastRowId, 1000)
-                if (page.isEmpty()) break
-                val seenInPage = HashSet<Pair<Long, String>>(page.size * safeKeys.size)
-                for (row in page) {
-                    val values = decodeMap(row.valuesJson)
-                    for (col in safeKeys) {
-                        val raw = values[col]
-                        if (raw.isNullOrBlank() || BarcodeNormalizer.isLossyScientificNotation(raw)) continue
-                        for (candidate in BarcodeNormalizer.lookupCandidates(raw)) {
-                            if (seenInPage.add(row.id to candidate)) {
-                                entries.add(
-                                    BarcodeIndexEntity(
-                                        workbookId = workbookId,
-                                        sheetName = sheetName,
-                                        rowId = row.id,
-                                        normalizedKey = candidate,
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-                lastRowId = page.last().id
-                if (page.size < 1000) break
-            }
-            ctx.ensureActive()
-
-            // 2. Commit key-column metadata and rebuilt indexes atomically in one transaction
+            // Stream 1,000-row pages directly inside one atomic transaction so heap stays O(1 page)
             db.withTransaction {
                 db.worksheetDao().updateKeyColumns(
                     workbookId = workbookId,
@@ -434,8 +446,38 @@ class CardScanRepository(
                     keyColumnsJson = json.encodeToString(safeKeys.toList()),
                 )
                 db.sheetRowDao().deleteBarcodeIndexesForSheet(workbookId, sheetName)
-                entries.chunked(1000).forEach { chunk ->
-                    db.sheetRowDao().insertBarcodeIndexes(chunk)
+
+                var lastRowId = 0L
+                while (true) {
+                    ctx.ensureActive()
+                    val page = db.sheetRowDao().getRowsForSheetPage(workbookId, sheetName, lastRowId, 1000)
+                    if (page.isEmpty()) break
+                    val pageEntries = ArrayList<BarcodeIndexEntity>(page.size * safeKeys.size)
+                    val seenInPage = HashSet<Pair<Long, String>>(page.size * safeKeys.size)
+                    for (row in page) {
+                        val values = decodeMap(row.valuesJson)
+                        for (col in safeKeys) {
+                            val raw = values[col]
+                            if (raw.isNullOrBlank() || BarcodeNormalizer.isLossyScientificNotation(raw)) continue
+                            for (candidate in BarcodeNormalizer.lookupCandidates(raw)) {
+                                if (seenInPage.add(row.id to candidate)) {
+                                    pageEntries.add(
+                                        BarcodeIndexEntity(
+                                            workbookId = workbookId,
+                                            sheetName = sheetName,
+                                            rowId = row.id,
+                                            normalizedKey = candidate,
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (pageEntries.isNotEmpty()) {
+                        db.sheetRowDao().insertBarcodeIndexes(pageEntries)
+                    }
+                    lastRowId = page.last().id
+                    if (page.size < 1000) break
                 }
             }
         }

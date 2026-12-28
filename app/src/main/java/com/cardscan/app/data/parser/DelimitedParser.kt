@@ -2,35 +2,38 @@ package com.cardscan.app.data.parser
 
 import com.cardscan.app.domain.BarcodeNormalizer
 import java.io.BufferedReader
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
-import java.io.SequenceInputStream
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 
 /**
  * RFC-4180 compliant CSV and TSV parser with:
- * - UTF-8 decoding + automatic Windows-1252 / ISO-8859-1 fallback
+ * - Full-file UTF-8 validation + automatic Windows-1252 / ISO-8859-1 fallback (zero 64 KB blind spot)
  * - Auto-detection of semicolon (;) vs comma (,) CSV delimiters
  * - Verbatim preservation of display values (e.g. "12.00", "1.0")
- * - True streaming chunked parsing that never loads large files fully into heap
+ * - Streaming stray-quote recovery so an unmatched quote never swallows trailing rows
+ * - Configurable 1-based header row index for sheets with title banners
  * - 25 MB safety guard
  */
 class DelimitedParser {
 
     companion object {
         private const val MAX_FILE_BYTES = 25 * 1024 * 1024 // 25 MB limit
-        private const val PROBE_BYTES = 64 * 1024 // 64 KB probe for charset & delimiter detection
     }
 
     fun parse(
         fileName: String,
         inputStream: InputStream,
         delimiter: Char = ',',
+        headerRowNumber: Int = 1,
     ): ParsedWorkbook {
         val rawBytes = readBoundedBytes(inputStream, MAX_FILE_BYTES)
         val rawText = decodeText(rawBytes).removePrefix("\uFEFF")
@@ -44,15 +47,16 @@ class DelimitedParser {
         val records = parseRecords(rawText, effectiveDelimiter)
             .filter { row -> row.any { it.isNotBlank() } }
 
-        if (records.isEmpty()) {
+        val safeHeaderIdx = (headerRowNumber - 1).coerceAtLeast(0)
+        if (records.size <= safeHeaderIdx) {
             return ParsedWorkbook(fileName = fileName, sheets = emptyList())
         }
 
-        val headers = buildUniqueHeaders(records.first())
+        val headers = buildUniqueHeaders(records[safeHeaderIdx])
         val suggestedKeys = ColumnDetector.detectKeyColumns(headers)
         var lossyScientificCount = 0
 
-        val rows = records.drop(1).mapIndexedNotNull { idx, cells ->
+        val rows = records.drop(safeHeaderIdx + 1).mapIndexedNotNull { idx, cells ->
             val values = LinkedHashMap<String, String>(headers.size)
             headers.forEachIndexed { colIndex, header ->
                 val trimmed = cells.getOrNull(colIndex)?.trim().orEmpty()
@@ -62,7 +66,7 @@ class DelimitedParser {
                 }
             }
             if (values.values.any { it.isNotBlank() }) {
-                ParsedRow(rowNumber = idx + 2, values = values)
+                ParsedRow(rowNumber = safeHeaderIdx + idx + 2, values = values)
             } else {
                 null
             }
@@ -80,79 +84,239 @@ class DelimitedParser {
     }
 
     /**
-     * Truly streams CSV/TSV rows in fixed-size chunks directly from [inputStream]
-     * without loading the entire file or full row list into memory.
+     * Reads up to [maxRows] non-empty rows from the start of a CSV/TSV stream for
+     * header-row auto-detection and previewing without loading the full file.
+     */
+    fun previewRows(
+        inputStream: InputStream,
+        delimiter: Char = ',',
+        maxRows: Int = 8,
+    ): List<List<String>> {
+        val sample = readUpToBytes(inputStream, 64 * 1024)
+        if (sample.isEmpty()) return emptyList()
+        val text = decodeText(sample).removePrefix("\uFEFF")
+        val effectiveDelimiter = if (delimiter == ',') detectDelimiter(text) else delimiter
+        return parseRecords(text, effectiveDelimiter)
+            .asSequence()
+            .filter { row -> row.any { it.isNotBlank() } }
+            .take(maxRows)
+            .map { row -> row.map { it.trim() } }
+            .toList()
+    }
+
+    /**
+     * Streams CSV/TSV rows in fixed-size chunks with bounded heap usage:
+     * - Spools bounded stream to a temp file (deleted in finally)
+     * - Validates UTF-8 across the entire file in 16 KB chunks (falling back to Windows-1252 if any byte fails)
+     * - Checks quote balance in O(1) RAM and automatically falls back to lenient line-by-line parsing
+     *   if a stray unclosed quote appears, preventing silent row loss
      */
     fun parseStreaming(
         fileName: String,
         inputStream: InputStream,
         delimiter: Char = ',',
         chunkSize: Int = 500,
+        headerRowNumber: Int = 1,
         onSheetMeta: (sheetName: String, headers: List<String>, suggestedKeys: Set<String>) -> Unit,
         onRowChunk: (sheetName: String, chunk: List<ParsedRow>) -> Unit,
     ) {
         val safeChunk = chunkSize.coerceAtLeast(1)
-        val bounded = BoundedInputStream(inputStream, MAX_FILE_BYTES)
+        val safeHeaderNumber = headerRowNumber.coerceAtLeast(1)
+        val tempFile = File.createTempFile("cardscan_csv_", ".tmp")
+        try {
+            val totalBytes = spoolBoundedToFile(inputStream, tempFile, MAX_FILE_BYTES)
+            if (totalBytes == 0L) return
 
-        // Read a small probe window to detect charset (UTF-8 vs Windows-1252) and delimiter
-        val probeBuffer = ByteArrayOutputStream()
-        val tmp = ByteArray(8192)
-        while (probeBuffer.size() < PROBE_BYTES) {
-            val toRead = minOf(tmp.size, PROBE_BYTES - probeBuffer.size())
-            val read = bounded.read(tmp, 0, toRead)
-            if (read == -1) break
-            probeBuffer.write(tmp, 0, read)
-        }
-        val probeBytes = probeBuffer.toByteArray()
-        if (probeBytes.isEmpty()) return
-
-        val charset = detectCharset(probeBytes)
-        val probeText = String(probeBytes, charset).removePrefix("\uFEFF")
-        val effectiveDelimiter = if (delimiter == ',') {
-            detectDelimiter(probeText)
-        } else {
-            delimiter
-        }
-
-        val combinedStream = SequenceInputStream(ByteArrayInputStream(probeBytes), bounded)
-        val reader = BufferedReader(InputStreamReader(combinedStream, charset), 16 * 1024)
-        val sheetName = fileName.substringBeforeLast('.').ifBlank { "Sheet1" }
-
-        var headers: List<String>? = null
-        var dataRowIndex = 0
-        val chunkBuffer = ArrayList<ParsedRow>(safeChunk)
-
-        streamRfc4180Records(reader, effectiveDelimiter) { rawCells ->
-            if (rawCells.none { it.isNotBlank() }) return@streamRfc4180Records
-
-            val currentHeaders = headers
-            if (currentHeaders == null) {
-                val cleanedFirst = rawCells.mapIndexed { idx, cell ->
-                    if (idx == 0) cell.removePrefix("\uFEFF") else cell
-                }
-                val resolvedHeaders = buildUniqueHeaders(cleanedFirst)
-                val suggestedKeys = ColumnDetector.detectKeyColumns(resolvedHeaders)
-                headers = resolvedHeaders
-                onSheetMeta(sheetName, resolvedHeaders, suggestedKeys)
+            val charset = detectFullFileCharset(tempFile)
+            val firstLine = readFirstNonBlankLine(tempFile, charset)?.removePrefix("\uFEFF").orEmpty()
+            val effectiveDelimiter = if (delimiter == ',') {
+                detectDelimiter(firstLine)
             } else {
-                dataRowIndex++
-                val values = LinkedHashMap<String, String>(currentHeaders.size)
-                currentHeaders.forEachIndexed { colIndex, header ->
-                    values[header] = rawCells.getOrNull(colIndex)?.trim().orEmpty()
-                }
-                if (values.values.any { it.isNotBlank() }) {
-                    chunkBuffer.add(ParsedRow(rowNumber = dataRowIndex + 1, values = values))
-                    if (chunkBuffer.size >= safeChunk) {
-                        onRowChunk(sheetName, chunkBuffer.toList())
-                        chunkBuffer.clear()
+                delimiter
+            }
+            val useLenientFallback = hasUnclosedRfc4180Quote(tempFile, charset, effectiveDelimiter)
+
+            val sheetName = fileName.substringBeforeLast('.').ifBlank { "Sheet1" }
+            var nonEmptySeen = 0
+            var headers: List<String>? = null
+            var dataRowIndex = 0
+            val chunkBuffer = ArrayList<ParsedRow>(safeChunk)
+
+            val handleRecord: (List<String>) -> Unit = { rawCells ->
+                if (rawCells.any { it.isNotBlank() }) {
+                    nonEmptySeen++
+                    val cleanedCells = if (nonEmptySeen == 1) {
+                        rawCells.mapIndexed { idx, cell ->
+                            if (idx == 0) cell.removePrefix("\uFEFF") else cell
+                        }
+                    } else {
+                        rawCells
+                    }
+
+                    if (nonEmptySeen == safeHeaderNumber) {
+                        val resolvedHeaders = buildUniqueHeaders(cleanedCells)
+                        val suggestedKeys = ColumnDetector.detectKeyColumns(resolvedHeaders)
+                        headers = resolvedHeaders
+                        onSheetMeta(sheetName, resolvedHeaders, suggestedKeys)
+                    } else if (nonEmptySeen > safeHeaderNumber) {
+                        val currentHeaders = headers
+                        if (currentHeaders != null) {
+                            dataRowIndex++
+                            val values = LinkedHashMap<String, String>(currentHeaders.size)
+                            currentHeaders.forEachIndexed { colIndex, header ->
+                                values[header] = cleanedCells.getOrNull(colIndex)?.trim().orEmpty()
+                            }
+                            if (values.values.any { it.isNotBlank() }) {
+                                chunkBuffer.add(
+                                    ParsedRow(
+                                        rowNumber = safeHeaderNumber + dataRowIndex,
+                                        values = values,
+                                    )
+                                )
+                                if (chunkBuffer.size >= safeChunk) {
+                                    onRowChunk(sheetName, chunkBuffer.toList())
+                                    chunkBuffer.clear()
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        if (chunkBuffer.isNotEmpty()) {
-            onRowChunk(sheetName, chunkBuffer.toList())
-            chunkBuffer.clear()
+            BufferedReader(InputStreamReader(FileInputStream(tempFile), charset), 16 * 1024).use { reader ->
+                if (useLenientFallback) {
+                    var line = reader.readLine()
+                    while (line != null) {
+                        if (line.isNotEmpty()) {
+                            handleRecord(parseSingleLineLenient(line, effectiveDelimiter))
+                        }
+                        line = reader.readLine()
+                    }
+                } else {
+                    streamRfc4180Records(reader, effectiveDelimiter, handleRecord)
+                }
+            }
+
+            if (chunkBuffer.isNotEmpty()) {
+                onRowChunk(sheetName, chunkBuffer.toList())
+                chunkBuffer.clear()
+            }
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    private fun spoolBoundedToFile(stream: InputStream, target: File, maxBytes: Int): Long {
+        val buffer = ByteArray(16 * 1024)
+        var total = 0L
+        FileOutputStream(target).buffered().use { out ->
+            while (true) {
+                val read = stream.read(buffer)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("File exceeds maximum supported size (25 MB).")
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+        return total
+    }
+
+    /**
+     * Streams the entire file in 16 KB chunks to verify strict UTF-8 validity without
+     * loading the file into RAM. Falls back to Windows-1252 if any invalid UTF-8 sequence exists.
+     */
+    private fun detectFullFileCharset(file: File): Charset {
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val inBuf = ByteBuffer.allocate(16 * 1024)
+        val outBuf = CharBuffer.allocate(16 * 1024)
+        val raw = ByteArray(16 * 1024)
+
+        val isValidUtf8 = runCatching {
+            FileInputStream(file).use { fis ->
+                var leftover = 0
+                while (true) {
+                    val read = fis.read(raw, leftover, raw.size - leftover)
+                    val endOfInput = read == -1
+                    val total = if (endOfInput) leftover else leftover + read
+                    inBuf.clear()
+                    inBuf.put(raw, 0, total)
+                    inBuf.flip()
+
+                    while (true) {
+                        outBuf.clear()
+                        val res = decoder.decode(inBuf, outBuf, endOfInput)
+                        if (res.isError) return@use false
+                        if (res.isUnderflow) break
+                    }
+
+                    if (endOfInput) {
+                        outBuf.clear()
+                        val flushRes = decoder.flush(outBuf)
+                        return@use !flushRes.isError
+                    }
+
+                    leftover = inBuf.remaining()
+                    if (leftover > 0) {
+                        inBuf.get(raw, 0, leftover)
+                    }
+                }
+            }
+            true
+        }.getOrDefault(false)
+
+        if (isValidUtf8) return StandardCharsets.UTF_8
+        return runCatching { Charset.forName("windows-1252") }
+            .getOrDefault(StandardCharsets.ISO_8859_1)
+    }
+
+    private fun readFirstNonBlankLine(file: File, charset: Charset): String? {
+        BufferedReader(InputStreamReader(FileInputStream(file), charset), 8192).use { reader ->
+            var line = reader.readLine()
+            while (line != null) {
+                if (line.isNotBlank()) return line
+                line = reader.readLine()
+            }
+        }
+        return null
+    }
+
+    /**
+     * Checks in O(1) memory whether strict RFC-4180 parsing of [file] would end inside an unclosed quote.
+     */
+    private fun hasUnclosedRfc4180Quote(file: File, charset: Charset, delimiter: Char): Boolean {
+        BufferedReader(InputStreamReader(FileInputStream(file), charset), 16 * 1024).use { reader ->
+            var inQuotes = false
+            var atFieldStart = true
+            while (true) {
+                val code = reader.read()
+                if (code == -1) break
+                val ch = code.toChar()
+                if (inQuotes) {
+                    if (ch == '"') {
+                        reader.mark(1)
+                        val next = reader.read()
+                        if (next != '"'.code) {
+                            if (next != -1) reader.reset()
+                            inQuotes = false
+                            atFieldStart = false
+                        }
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> if (atFieldStart) {
+                            inQuotes = true
+                            atFieldStart = false
+                        }
+                        delimiter, '\r', '\n' -> atFieldStart = true
+                        else -> atFieldStart = false
+                    }
+                }
+            }
+            return inQuotes
         }
     }
 
@@ -164,31 +328,6 @@ class DelimitedParser {
             seen[base] = count + 1
             if (count == 0) base else "${base}_${count + 1}"
         }
-    }
-
-    private fun detectCharset(sampleBytes: ByteArray): Charset {
-        // Trim up to 3 trailing bytes in case the probe window split a multi-byte UTF-8 sequence
-        var end = sampleBytes.size
-        var trimmed = 0
-        while (end > 0 && trimmed < 3 && (sampleBytes[end - 1].toInt() and 0xC0) == 0x80) {
-            end--
-            trimmed++
-        }
-        if (end > 0 && (sampleBytes[end - 1].toInt() and 0x80) != 0 && trimmed < 3) {
-            end--
-        }
-        val sliceLen = if (end > 0) end else sampleBytes.size
-        val isValidUtf8 = runCatching {
-            StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(sampleBytes, 0, sliceLen))
-            true
-        }.getOrDefault(false)
-        if (isValidUtf8) return StandardCharsets.UTF_8
-
-        return runCatching { Charset.forName("windows-1252") }
-            .getOrDefault(StandardCharsets.ISO_8859_1)
     }
 
     private fun decodeText(bytes: ByteArray): String {
@@ -232,6 +371,18 @@ class DelimitedParser {
             if (total > maxBytes) {
                 throw IllegalArgumentException("File exceeds maximum supported size (25 MB).")
             }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    private fun readUpToBytes(stream: InputStream, limit: Int): ByteArray {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        while (out.size() < limit) {
+            val toRead = minOf(buffer.size, limit - out.size())
+            val read = stream.read(buffer, 0, toRead)
+            if (read == -1) break
             out.write(buffer, 0, read)
         }
         return out.toByteArray()
@@ -401,38 +552,5 @@ class DelimitedParser {
         }
         row.add(field.toString())
         return row
-    }
-
-    private class BoundedInputStream(
-        private val delegate: InputStream,
-        private val maxBytes: Int,
-    ) : InputStream() {
-        private var totalRead = 0
-
-        override fun read(): Int {
-            val b = delegate.read()
-            if (b != -1) {
-                totalRead++
-                if (totalRead > maxBytes) {
-                    throw IllegalArgumentException("File exceeds maximum supported size (25 MB).")
-                }
-            }
-            return b
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            val count = delegate.read(b, off, len)
-            if (count > 0) {
-                totalRead += count
-                if (totalRead > maxBytes) {
-                    throw IllegalArgumentException("File exceeds maximum supported size (25 MB).")
-                }
-            }
-            return count
-        }
-
-        override fun close() {
-            delegate.close()
-        }
     }
 }

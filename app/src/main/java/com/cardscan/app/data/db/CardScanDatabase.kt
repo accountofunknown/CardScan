@@ -15,7 +15,7 @@ import androidx.room.RoomDatabase
         ScanLogEntity::class,
     ],
     version = 1,
-    exportSchema = false,
+    exportSchema = true,
 )
 abstract class CardScanDatabase : RoomDatabase() {
     abstract fun workbookDao(): WorkbookDao

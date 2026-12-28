@@ -14,6 +14,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.cardscan.app.data.prefs.AppPreferences
 import com.cardscan.app.data.prefs.AppThemeMode
+import com.cardscan.app.data.parser.HeaderRowDetector
+import com.cardscan.app.data.parser.ImportConflictStrategy
 import com.cardscan.app.data.parser.ImportResult
 import com.cardscan.app.data.repository.CardScanRepository
 import com.cardscan.app.domain.CardTemplate
@@ -48,6 +50,14 @@ enum class CardScanTab(val label: String) {
     HISTORY("History"),
     SHEETS("Sheets"),
 }
+
+data class PendingImportRequest(
+    val uri: Uri,
+    val fileName: String,
+    val previewRows: List<List<String>>,
+    val suggestedHeaderRow: Int,
+    val hasFilenameConflict: Boolean,
+)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
@@ -108,6 +118,9 @@ class MainViewModel(
 
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
+
+    private val _pendingImport = MutableStateFlow<PendingImportRequest?>(null)
+    val pendingImport: StateFlow<PendingImportRequest?> = _pendingImport.asStateFlow()
 
     private val _isReindexing = MutableStateFlow(false)
     val isReindexing: StateFlow<Boolean> = _isReindexing.asStateFlow()
@@ -303,8 +316,58 @@ class MainViewModel(
         repository.importLocalFile(file)
     }
 
-    fun importFile(context: Context, uri: Uri) = runImport {
-        repository.importSpreadsheet(context, uri)
+    fun importFile(context: Context, uri: Uri) {
+        if (_isImporting.value) return
+        viewModelScope.launch {
+            try {
+                val (fileName, previewRows) = repository.previewImportUri(context, uri)
+                val hasConflict = repository.hasWorkbookWithFileName(fileName)
+                val suggestedHeaderRow = HeaderRowDetector.suggestHeaderRow(previewRows)
+                if (hasConflict || suggestedHeaderRow > 1) {
+                    _pendingImport.value = PendingImportRequest(
+                        uri = uri,
+                        fileName = fileName,
+                        previewRows = previewRows.take(6),
+                        suggestedHeaderRow = suggestedHeaderRow,
+                        hasFilenameConflict = hasConflict,
+                    )
+                } else {
+                    runImport {
+                        repository.importSpreadsheet(
+                            context = context,
+                            uri = uri,
+                            conflictStrategy = ImportConflictStrategy.REPLACE_EXISTING,
+                            headerRowNumber = 1,
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Exception) {
+                _statusBanner.value = "Import failed: ${err.message ?: "Unsupported file"}"
+            }
+        }
+    }
+
+    fun confirmPendingImport(
+        context: Context,
+        conflictStrategy: ImportConflictStrategy,
+        headerRowNumber: Int,
+    ) {
+        val pending = _pendingImport.value ?: return
+        _pendingImport.value = null
+        runImport {
+            repository.importSpreadsheet(
+                context = context,
+                uri = pending.uri,
+                conflictStrategy = conflictStrategy,
+                headerRowNumber = headerRowNumber.coerceAtLeast(1),
+            )
+        }
+    }
+
+    fun dismissPendingImport() {
+        _pendingImport.value = null
     }
 
     private fun runImport(action: suspend () -> ImportResult) {

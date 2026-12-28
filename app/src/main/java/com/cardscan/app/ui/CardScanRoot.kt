@@ -1,7 +1,28 @@
 package com.cardscan.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import com.cardscan.app.data.parser.ImportConflictStrategy
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.History
@@ -85,6 +106,9 @@ fun CardScanRoot(
         return
     }
 
+    val context = LocalContext.current
+    val pendingImport by viewModel.pendingImport.collectAsStateWithLifecycle()
+
     Scaffold(
         modifier = modifier,
         containerColor = MaterialTheme.colorScheme.background,
@@ -97,6 +121,161 @@ fun CardScanRoot(
             modifier = Modifier.padding(innerPadding),
         )
     }
+
+    pendingImport?.let { request ->
+        ImportOptionsDialog(
+            request = request,
+            onDismiss = viewModel::dismissPendingImport,
+            onConfirm = { strategy, headerRow ->
+                viewModel.confirmPendingImport(
+                    context = context,
+                    conflictStrategy = strategy,
+                    headerRowNumber = headerRow,
+                )
+            },
+        )
+    }
+}
+
+@Composable
+private fun ImportOptionsDialog(
+    request: PendingImportRequest,
+    onDismiss: () -> Unit,
+    onConfirm: (ImportConflictStrategy, Int) -> Unit,
+) {
+    var selectedStrategy by remember(request.fileName) {
+        mutableStateOf(ImportConflictStrategy.REPLACE_EXISTING)
+    }
+    var selectedHeaderRow by remember(request.fileName, request.suggestedHeaderRow) {
+        mutableIntStateOf(request.suggestedHeaderRow)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (request.hasFilenameConflict) {
+                    "Workbook Already Exists"
+                } else {
+                    "Confirm Header Row"
+                },
+                style = MaterialTheme.typography.titleMedium,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (request.hasFilenameConflict) {
+                    Text(
+                        text = ""${request.fileName}" is already imported. Replace it (preserving your card templates and key columns) or keep both as separate workbooks?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    listOf(
+                        ImportConflictStrategy.REPLACE_EXISTING to "Replace existing (keep templates & keys)",
+                        ImportConflictStrategy.KEEP_BOTH to "Keep both as a new workbook",
+                    ).forEach { (strategy, label) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedStrategy = strategy },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selectedStrategy == strategy,
+                                onClick = { selectedStrategy = strategy },
+                            )
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+
+                if (request.previewRows.size > 1) {
+                    Text(
+                        text = "Header row (rows above it will be skipped):",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    val rowSummaries = remember(request.previewRows) {
+                        request.previewRows.map { cells ->
+                            cells.filter { it.isNotBlank() }
+                                .take(4)
+                                .joinToString(" · ")
+                                .ifEmpty { "(empty)" }
+                        }
+                    }
+                    rowSummaries.forEachIndexed { idx, summary ->
+                        val rowNum = idx + 1
+                        val isSelected = selectedHeaderRow == rowNum
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedHeaderRow = rowNum },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Row $rowNum",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                )
+                                Text(
+                                    text = summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(selectedStrategy, selectedHeaderRow) }) {
+                Text("Import")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

@@ -20,6 +20,9 @@ interface WorkbookDao {
     @Query("SELECT * FROM workbooks WHERE fileName = :fileName ORDER BY importedAt DESC LIMIT 1")
     suspend fun getWorkbookByFileName(fileName: String): WorkbookEntity?
 
+    @Query("SELECT fileName FROM workbooks")
+    suspend fun getAllFileNames(): List<String>
+
     @Query("UPDATE workbooks SET isSelected = 0")
     suspend fun clearSelection()
 

@@ -15,6 +15,12 @@ CardScan is a native offline-first Android application (Kotlin + Jetpack Compose
   - Customize individual fields: show/hide, assign slot roles, rename labels, reorder up/down, bold/highlight, and set per-field colors and text size with live preview.
 - **Scan History, Count Tally & Export**: Grouped `Tally` and chronological `Log` views with matched/missing counters, `All / Matched / Missing` filters, and export to `CSV` (UTF-8 BOM + formula-injection neutralization), `TSV`, `JSON`, `Markdown`, or `HTML`.
 
+## Supported Formats & File-Size Limits
+
+- **Excel Workbooks (`.xlsx`, `.xlsm`)**: Multi-worksheet support, 1900 & 1904 date systems, custom zero-padded formats, and configurable header rows. Safety limits: **25 MB** max uncompressed XML per worksheet and **60 MB** max total uncompressed XML per workbook.
+- **Delimited Text (`.csv`, `.tsv`)**: Auto-detects comma (`,`) vs. semicolon (`;`), validates UTF-8 across the entire file with automatic Windows-1252 fallback, preserves display decimals verbatim (`12.00`, `1.0`), flags Excel-truncated scientific barcodes (`8.90E+12`), and recovers from stray unclosed quotes. Safety limit: **25 MB** per file.
+- **Unsupported**: Legacy binary `.xls` (Excel 97–2003) files must be saved as `.xlsx` or `.csv` before importing.
+
 ## Building the APK via GitHub Actions (No Desktop IDE Required)
 
 1. Push the contents of this folder to your GitHub repository.

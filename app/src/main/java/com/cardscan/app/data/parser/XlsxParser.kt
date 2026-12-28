@@ -2,6 +2,7 @@ package com.cardscan.app.data.parser
 
 import com.cardscan.app.domain.BarcodeNormalizer
 import org.xml.sax.Attributes
+import org.xml.sax.SAXException
 import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -22,7 +23,8 @@ import kotlin.math.roundToLong
 /**
  * Pure-Kotlin, zero-external-dependency streaming OOXML (.xlsx) parser.
  * Supports xl/styles.xml date (1900 & 1904 systems) and zero-padded number formats,
- * true SAX chunked streaming with temp-file worksheet spooling, and XXE/zip-bomb hardening.
+ * configurable header rows, true SAX chunked streaming with temp-file worksheet spooling,
+ * and XXE/zip-bomb hardening.
  */
 class XlsxParser {
 
@@ -51,7 +53,13 @@ class XlsxParser {
         val use1904DateSystem: Boolean,
     )
 
-    fun parse(fileName: String, inputStream: InputStream): ParsedWorkbook {
+    private class PreviewStopException : SAXException("Preview row limit reached")
+
+    fun parse(
+        fileName: String,
+        inputStream: InputStream,
+        headerRowNumber: Int = 1,
+    ): ParsedWorkbook {
         val sheets = mutableListOf<ParsedSheet>()
         val sheetHeaders = LinkedHashMap<String, List<String>>()
         val sheetKeys = LinkedHashMap<String, Set<String>>()
@@ -61,6 +69,7 @@ class XlsxParser {
             fileName = fileName,
             inputStream = inputStream,
             chunkSize = 500,
+            headerRowNumber = headerRowNumber,
             onSheetMeta = { name, headers, suggestedKeys ->
                 sheetHeaders[name] = headers
                 sheetKeys[name] = suggestedKeys
@@ -94,6 +103,74 @@ class XlsxParser {
     }
 
     /**
+     * Extracts up to [maxRows] non-empty rows from the first worksheet for header-row previewing.
+     */
+    fun previewFirstSheetRows(inputStream: InputStream, maxRows: Int = 8): List<List<String>> {
+        val metaEntries = mutableMapOf<String, ByteArray>()
+        val sheetTempFiles = mutableMapOf<String, File>()
+        var totalBytesRead = 0L
+
+        try {
+            ZipInputStream(inputStream).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val normalizedName = entry.name.replace('\\', '/').trimStart('/')
+                        val lowerName = normalizedName.lowercase(Locale.ROOT)
+                        val isMeta = lowerName == "xl/workbook.xml" ||
+                            lowerName == "xl/_rels/workbook.xml.rels" ||
+                            lowerName == "xl/sharedstrings.xml" ||
+                            lowerName == "xl/styles.xml"
+                        val isWorksheet = lowerName.startsWith("xl/worksheets/") && lowerName.endsWith(".xml")
+
+                        if (isMeta) {
+                            val bytes = readBoundedBytes(zis, MAX_ENTRY_BYTES)
+                            totalBytesRead += bytes.size
+                            if (totalBytesRead > MAX_TOTAL_BYTES) {
+                                throw IllegalArgumentException("Spreadsheet exceeds maximum supported uncompressed size (60 MB).")
+                            }
+                            metaEntries[lowerName] = bytes
+                        } else if (isWorksheet) {
+                            val tempFile = File.createTempFile("cardscan_prev_", ".xml")
+                            sheetTempFiles[lowerName] = tempFile
+                            val written = spoolBoundedToFile(zis, tempFile, MAX_ENTRY_BYTES)
+                            totalBytesRead += written
+                            if (totalBytesRead > MAX_TOTAL_BYTES) {
+                                throw IllegalArgumentException("Spreadsheet exceeds maximum supported uncompressed size (60 MB).")
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+
+            val sharedStrings = metaEntries["xl/sharedstrings.xml"]?.let { parseSharedStrings(it) } ?: emptyList()
+            val stylesInfo = metaEntries["xl/styles.xml"]?.let { parseStyles(it) } ?: StylesInfo()
+            val relMap = metaEntries["xl/_rels/workbook.xml.rels"]?.let { parseRelationships(it) } ?: emptyMap()
+            val workbookMeta = metaEntries["xl/workbook.xml"]?.let { parseWorkbookMetadata(it, relMap) }
+                ?: WorkbookMetadata(
+                    sheets = sheetTempFiles.keys.sorted().mapIndexed { idx, path ->
+                        SheetDescriptor("Sheet${idx + 1}", path)
+                    },
+                    use1904DateSystem = false,
+                )
+
+            val firstSheet = workbookMeta.sheets.firstOrNull() ?: return emptyList()
+            val sheetFile = sheetTempFiles[firstSheet.targetPath.lowercase(Locale.ROOT)] ?: return emptyList()
+            return readPreviewRowsFromSheetFile(
+                sheetFile = sheetFile,
+                sharedStrings = sharedStrings,
+                stylesInfo = stylesInfo,
+                use1904DateSystem = workbookMeta.use1904DateSystem,
+                maxRows = maxRows,
+            )
+        } finally {
+            sheetTempFiles.values.forEach { runCatching { it.delete() } }
+        }
+    }
+
+    /**
      * Truly streams parsed XLSX rows in fixed-size chunks directly from SAX row events.
      * Worksheet XML entries are spooled to temporary files so large sheets never occupy heap
      * simultaneously, and each worksheet is streamed in [chunkSize] batches before cleanup.
@@ -102,10 +179,12 @@ class XlsxParser {
         fileName: String,
         inputStream: InputStream,
         chunkSize: Int = 500,
+        headerRowNumber: Int = 1,
         onSheetMeta: (sheetName: String, headers: List<String>, suggestedKeys: Set<String>) -> Unit,
         onRowChunk: (sheetName: String, chunk: List<ParsedRow>) -> Unit,
     ) {
         val safeChunk = chunkSize.coerceAtLeast(1)
+        val safeHeaderNumber = headerRowNumber.coerceAtLeast(1)
         val metaEntries = mutableMapOf<String, ByteArray>()
         val sheetTempFiles = mutableMapOf<String, File>()
         var totalBytesRead = 0L
@@ -175,6 +254,7 @@ class XlsxParser {
                     stylesInfo = stylesInfo,
                     use1904DateSystem = workbookMeta.use1904DateSystem,
                     chunkSize = safeChunk,
+                    headerRowNumber = safeHeaderNumber,
                     onSheetMeta = onSheetMeta,
                     onRowChunk = onRowChunk,
                 )
@@ -186,6 +266,92 @@ class XlsxParser {
         }
     }
 
+    private fun readPreviewRowsFromSheetFile(
+        sheetFile: File,
+        sharedStrings: List<String>,
+        stylesInfo: StylesInfo,
+        use1904DateSystem: Boolean,
+        maxRows: Int,
+    ): List<List<String>> {
+        val result = mutableListOf<List<String>>()
+        val parser = createSecureSaxParser()
+        try {
+            FileInputStream(sheetFile).buffered().use { fis ->
+                parser.parse(
+                    fis,
+                    object : DefaultHandler() {
+                        private var currentRowCells = mutableMapOf<Int, CellValue>()
+                        private var currentColIndex = -1
+                        private var currentCellType = ""
+                        private var currentStyleIndex: Int? = null
+                        private var inValue = false
+                        private var inInlineText = false
+                        private val valueBuffer = StringBuilder()
+
+                        override fun startElement(uri: String?, localName: String?, qName: String, attributes: Attributes) {
+                            when (qName.substringAfter(':')) {
+                                "row" -> {
+                                    currentRowCells = mutableMapOf()
+                                    currentColIndex = -1
+                                }
+                                "c" -> {
+                                    val ref = attributes.getValue("r")
+                                    currentColIndex = if (ref != null) columnLettersToIndex(ref) else currentColIndex + 1
+                                    currentCellType = attributes.getValue("t") ?: ""
+                                    currentStyleIndex = attributes.getValue("s")?.toIntOrNull()
+                                    valueBuffer.clear()
+                                }
+                                "v" -> inValue = true
+                                "t" -> if (currentCellType == "inlineStr") inInlineText = true
+                            }
+                        }
+
+                        override fun characters(ch: CharArray, start: Int, length: Int) {
+                            if (inValue || inInlineText) valueBuffer.append(ch, start, length)
+                        }
+
+                        override fun endElement(uri: String?, localName: String?, qName: String) {
+                            when (qName.substringAfter(':')) {
+                                "v" -> inValue = false
+                                "t" -> inInlineText = false
+                                "c" -> {
+                                    if (currentColIndex >= 0) {
+                                        val raw = valueBuffer.toString()
+                                        val isNumeric = currentCellType.isEmpty() || currentCellType == "n"
+                                        val resolved = when (currentCellType) {
+                                            "s" -> raw.trim().toIntOrNull()?.let { sharedStrings.getOrNull(it) }.orEmpty()
+                                            "b" -> if (raw.trim() == "1") "TRUE" else "FALSE"
+                                            "e" -> ""
+                                            else -> raw
+                                        }
+                                        if (resolved.isNotEmpty()) {
+                                            currentRowCells[currentColIndex] = CellValue(resolved, isNumeric, currentStyleIndex)
+                                        }
+                                    }
+                                }
+                                "row" -> {
+                                    if (currentRowCells.values.none { it.text.isNotBlank() }) return
+                                    val maxCol = (currentRowCells.keys.maxOrNull() ?: 0).coerceAtMost(24)
+                                    val rowList = (0..maxCol).map { idx ->
+                                        val cell = currentRowCells[idx]
+                                        if (cell != null) formatCellValue(cell, stylesInfo, use1904DateSystem) else ""
+                                    }
+                                    result.add(rowList)
+                                    if (result.size >= maxRows) {
+                                        throw PreviewStopException()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        } catch (_: PreviewStopException) {
+            // Normal early termination once preview rows are collected
+        }
+        return result
+    }
+
     private fun streamWorksheetFile(
         sheetFile: File,
         sheetName: String,
@@ -193,12 +359,14 @@ class XlsxParser {
         stylesInfo: StylesInfo,
         use1904DateSystem: Boolean,
         chunkSize: Int,
+        headerRowNumber: Int,
         onSheetMeta: (sheetName: String, headers: List<String>, suggestedKeys: Set<String>) -> Unit,
         onRowChunk: (sheetName: String, chunk: List<ParsedRow>) -> Unit,
     ) {
         val parser = createSecureSaxParser()
         val chunkBuffer = ArrayList<ParsedRow>(chunkSize)
         var resolvedHeaders: List<String>? = null
+        var nonEmptySeen = 0
         var rowCounter = 0
 
         FileInputStream(sheetFile).buffered().use { fis ->
@@ -269,6 +437,9 @@ class XlsxParser {
                             }
                             "row" -> {
                                 if (currentRowCells.values.none { it.text.isNotBlank() }) return
+                                nonEmptySeen++
+                                if (nonEmptySeen < headerRowNumber) return
+
                                 val headers = resolvedHeaders
                                 if (headers == null) {
                                     val maxCol = currentRowCells.keys.maxOrNull() ?: 0
@@ -360,10 +531,8 @@ class XlsxParser {
         val fracDay = serial - wholeDays
         val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US)
         if (use1904DateSystem) {
-            // Excel 1904 date system epoch (Mac Excel): serial 0 = 1904-01-01
             cal.set(1904, Calendar.JANUARY, 1, 0, 0, 0)
         } else {
-            // Excel 1900 date system epoch (1899-12-30 compensates for Excel's 1900-02-29 leap-year bug)
             cal.set(1899, Calendar.DECEMBER, 30, 0, 0, 0)
         }
         cal.set(Calendar.MILLISECOND, 0)
