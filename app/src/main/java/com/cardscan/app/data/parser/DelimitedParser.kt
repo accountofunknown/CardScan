@@ -237,6 +237,7 @@ class DelimitedParser {
 
         val isValidUtf8 = runCatching {
             FileInputStream(file).use { fis ->
+                var valid = true
                 var leftover = 0
                 while (true) {
                     val read = fis.read(raw, leftover, raw.size - leftover)
@@ -249,14 +250,20 @@ class DelimitedParser {
                     while (true) {
                         outBuf.clear()
                         val res = decoder.decode(inBuf, outBuf, endOfInput)
-                        if (res.isError) return@use false
+                        if (res.isError) {
+                            valid = false
+                            break
+                        }
                         if (res.isUnderflow) break
                     }
+
+                    if (!valid) break
 
                     if (endOfInput) {
                         outBuf.clear()
                         val flushRes = decoder.flush(outBuf)
-                        return@use !flushRes.isError
+                        valid = !flushRes.isError
+                        break
                     }
 
                     leftover = inBuf.remaining()
@@ -264,8 +271,8 @@ class DelimitedParser {
                         inBuf.get(raw, 0, leftover)
                     }
                 }
+                valid
             }
-            true
         }.getOrDefault(false)
 
         if (isValidUtf8) return StandardCharsets.UTF_8
