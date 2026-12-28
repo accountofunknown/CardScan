@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
+import java.io.File
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -297,12 +298,20 @@ class MainViewModel(
         _statusBanner.value = null
     }
 
-    fun importFile(context: Context, uri: Uri) {
+    fun importLocalFile(file: File) = runImport {
+        repository.importLocalFile(file)
+    }
+
+    fun importFile(context: Context, uri: Uri) = runImport {
+        repository.importSpreadsheet(context, uri)
+    }
+
+    private fun runImport(action: suspend () -> Unit) {
         if (_isImporting.value) return
         viewModelScope.launch {
             _isImporting.value = true
             try {
-                repository.importSpreadsheet(context, uri)
+                action()
                 _studioSheetName.value = null
                 _lookupResult.value = ScanLookupResult.Idle
                 _statusBanner.value = "Spreadsheet imported and indexed offline."

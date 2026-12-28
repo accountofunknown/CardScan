@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 
 class SpreadsheetImporter(
@@ -34,6 +35,23 @@ class SpreadsheetImporter(
                         delimitedParser.parse(fileName, stream, delimiter = ',')
                     }
                 }
+            }
+        }
+    }
+
+
+    suspend fun importFile(file: File): ParsedWorkbook = withContext(Dispatchers.IO) {
+        require(file.exists() && file.canRead()) { "File not readable: ${file.name}" }
+        val fileName = file.name
+        val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        file.inputStream().use { stream ->
+            when (extension) {
+                "xls" -> throw IllegalArgumentException(
+                    "Legacy .xls (Excel 97-2003) format is not supported. Please save as .xlsx or .csv and import again."
+                )
+                "xlsx", "xlsm" -> xlsxParser.parse(fileName, stream)
+                "tsv" -> delimitedParser.parse(fileName, stream, delimiter = '\t')
+                else -> delimitedParser.parse(fileName, stream, delimiter = ',')
             }
         }
     }

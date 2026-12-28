@@ -1,6 +1,8 @@
 package com.cardscan.app
 
+import android.content.pm.ApplicationInfo
 import android.graphics.Color
+import java.io.File
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -48,6 +50,18 @@ class MainActivity : ComponentActivity() {
                     statusBarStyle = barStyle,
                     navigationBarStyle = barStyle,
                 )
+            }
+
+            // Debug-only hook used by CI emulator audit to import staged mock workbooks automatically.
+            val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            val debugImportPath = if (isDebuggable) intent?.getStringExtra("com.cardscan.app.EXTRA_DEBUG_IMPORT_PATH") else null
+            LaunchedEffect(debugImportPath) {
+                if (!debugImportPath.isNullOrBlank()) {
+                    val staged = File(debugImportPath)
+                    if (staged.exists() && staged.canRead()) {
+                        viewModel.importLocalFile(staged)
+                    }
+                }
             }
 
             CardScanTheme(themeMode = themeMode) {

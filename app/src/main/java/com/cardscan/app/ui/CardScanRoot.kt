@@ -22,7 +22,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.annotation.StringRes
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.cardscan.app.R
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -34,11 +37,17 @@ import com.cardscan.app.ui.screens.ScanScreen
 import com.cardscan.app.ui.screens.SettingsScreen
 import com.cardscan.app.ui.screens.SheetsScreen
 
+private data class NavDestination(
+    val tab: CardScanTab,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    @StringRes val labelRes: Int,
+)
+
 private val NavItems = listOf(
-    Triple(CardScanTab.SCAN, Icons.Default.QrCodeScanner, "Scan"),
-    Triple(CardScanTab.STUDIO, Icons.Default.DashboardCustomize, "Card Studio"),
-    Triple(CardScanTab.HISTORY, Icons.Default.History, "History"),
-    Triple(CardScanTab.SHEETS, Icons.Default.TableChart, "Sheets"),
+    NavDestination(CardScanTab.SCAN, Icons.Default.QrCodeScanner, R.string.nav_scan),
+    NavDestination(CardScanTab.STUDIO, Icons.Default.DashboardCustomize, R.string.nav_studio),
+    NavDestination(CardScanTab.HISTORY, Icons.Default.History, R.string.nav_history),
+    NavDestination(CardScanTab.SHEETS, Icons.Default.TableChart, R.string.nav_sheets),
 )
 
 @Composable
@@ -168,7 +177,10 @@ private fun CardScanBottomBarHost(viewModel: MainViewModel) {
         containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
         tonalElevation = 0.dp,
     ) {
-        NavItems.forEach { (tab, icon, label) ->
+        NavItems.forEach { item ->
+            val tab = item.tab
+            val icon = item.icon
+            val label = stringResource(item.labelRes)
             NavigationBarItem(
                 selected = selectedTab == tab,
                 onClick = { viewModel.selectTab(tab) },

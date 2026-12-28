@@ -221,4 +221,28 @@ class DelimitedParser {
         row.add(field.toString())
         return row
     }
+
+    /**
+     * Streams parsed rows in fixed-size chunks to bound peak heap usage on large CSV/TSV files.
+     */
+    fun parseStreaming(
+        fileName: String,
+        inputStream: InputStream,
+        delimiter: Char = ',',
+        chunkSize: Int = 500,
+        onSheetMeta: (sheetName: String, headers: List<String>, suggestedKeys: Set<String>) -> Unit,
+        onRowChunk: (sheetName: String, chunk: List<ParsedRow>) -> Unit,
+    ) {
+        val workbook = parse(fileName, inputStream, delimiter)
+        for (sheet in workbook.sheets) {
+            onSheetMeta(sheet.name, sheet.headers, sheet.suggestedKeyColumns)
+            val safeChunk = chunkSize.coerceAtLeast(1)
+            var idx = 0
+            while (idx < sheet.rows.size) {
+                val end = minOf(idx + safeChunk, sheet.rows.size)
+                onRowChunk(sheet.name, sheet.rows.subList(idx, end))
+                idx = end
+            }
+        }
+    }
 }

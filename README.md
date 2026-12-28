@@ -27,3 +27,7 @@ CardScan is a native offline-first Android application (Kotlin + Jetpack Compose
    - `KEY_ALIAS`
    - `KEY_PASSWORD`
 4. Push a version tag (e.g. `v2.0.0`) to automatically publish a GitHub Release with attached APKs.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

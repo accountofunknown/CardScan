@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.cardscan.app.domain.ScanCooldownTracker
 import com.cardscan.app.ui.theme.CardScanThemeTokens
 import com.cardscan.app.ui.theme.MonoSmallStyle
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
@@ -96,7 +97,7 @@ fun CameraScannerViewport(
     val latestOnBarcodeDetected by rememberUpdatedState(onBarcodeDetected)
 
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    val recentScanTimes = remember { mutableMapOf<String, Long>() }
+    val cooldownTracker = remember { ScanCooldownTracker() }
 
     LaunchedEffect(boundCamera, torchEnabled) {
         boundCamera?.cameraControl?.enableTorch(torchEnabled)
@@ -119,14 +120,7 @@ fun CameraScannerViewport(
                 LiveCameraPreview(
                     onCameraBound = { boundCamera = it },
                     onBarcodeRaw = { rawValue ->
-                        val now = System.currentTimeMillis()
-                        val cooldownMs = 3500L
-                        val lastTime = recentScanTimes[rawValue] ?: 0L
-                        if (now - lastTime > cooldownMs) {
-                            recentScanTimes[rawValue] = now
-                            if (recentScanTimes.size > 64) {
-                                recentScanTimes.entries.removeAll { now - it.value > 60_000L }
-                            }
+                        if (cooldownTracker.shouldAccept(rawValue)) {
                             latestOnBarcodeDetected(rawValue)
                             if (!latestContinuous) {
                                 latestOnToggleScanning()

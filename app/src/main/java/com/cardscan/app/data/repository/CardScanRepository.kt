@@ -10,6 +10,7 @@ import com.cardscan.app.data.db.ScanLogEntity
 import com.cardscan.app.data.db.SheetRowEntity
 import com.cardscan.app.data.db.WorkbookEntity
 import com.cardscan.app.data.db.WorksheetEntity
+import com.cardscan.app.data.parser.ParsedWorkbook
 import com.cardscan.app.data.parser.SpreadsheetImporter
 import com.cardscan.app.domain.BarcodeNormalizer
 import com.cardscan.app.domain.CardDensity
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.UUID
 
 class CardScanRepository(
@@ -101,6 +103,15 @@ class CardScanRepository(
 
     suspend fun importSpreadsheet(context: Context, uri: Uri): Long = withContext(Dispatchers.IO) {
         val parsed = importer.importUri(context, uri)
+        persistParsedWorkbook(parsed)
+    }
+
+    suspend fun importLocalFile(file: File): Long = withContext(Dispatchers.IO) {
+        val parsed = importer.importFile(file)
+        persistParsedWorkbook(parsed)
+    }
+
+    private suspend fun persistParsedWorkbook(parsed: ParsedWorkbook): Long {
         require(parsed.sheets.isNotEmpty()) { "No non-empty worksheets found in ${parsed.fileName}." }
 
         val now = System.currentTimeMillis()

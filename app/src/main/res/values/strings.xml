@@ -1,3 +1,12 @@
 <resources>
     <string name="app_name">CardScan</string>
+    <string name="nav_scan">Scan</string>
+    <string name="nav_studio">Card Studio</string>
+    <string name="nav_history">History</string>
+    <string name="nav_sheets">Sheets</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_discard">Discard</string>
+    <string name="dialog_unsaved_title">Unsaved Layout Changes</string>
+    <string name="dialog_delete_template_title">Delete Layout Preset?</string>
 </resources>

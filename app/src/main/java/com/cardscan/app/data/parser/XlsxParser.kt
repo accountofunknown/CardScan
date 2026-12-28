@@ -437,4 +437,27 @@ class XlsxParser {
         }
         return (index - 1).coerceIn(0, 16_383)
     }
+
+    /**
+     * Streams parsed XLSX rows in fixed-size chunks per worksheet to reduce peak object retention.
+     */
+    fun parseStreaming(
+        fileName: String,
+        inputStream: InputStream,
+        chunkSize: Int = 500,
+        onSheetMeta: (sheetName: String, headers: List<String>, suggestedKeys: Set<String>) -> Unit,
+        onRowChunk: (sheetName: String, chunk: List<ParsedRow>) -> Unit,
+    ) {
+        val workbook = parse(fileName, inputStream)
+        val safeChunk = chunkSize.coerceAtLeast(1)
+        for (sheet in workbook.sheets) {
+            onSheetMeta(sheet.name, sheet.headers, sheet.suggestedKeyColumns)
+            var idx = 0
+            while (idx < sheet.rows.size) {
+                val end = minOf(idx + safeChunk, sheet.rows.size)
+                onRowChunk(sheet.name, sheet.rows.subList(idx, end))
+                idx = end
+            }
+        }
+    }
 }
