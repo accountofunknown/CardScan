@@ -827,4 +827,3 @@ fun CardStudioScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)

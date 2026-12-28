@@ -49,6 +49,7 @@ import com.cardscan.app.domain.CardTextAlign
 import com.cardscan.app.ui.components.CardScanFilterChip
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SizeAndShapePanel(
     template: CardTemplate,
