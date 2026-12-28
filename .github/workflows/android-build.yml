@@ -9,25 +9,30 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  build:
+  unzip:
+    name: Extract Uploaded ZIP (if present)
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      extracted_sha: ${{ steps.extract.outputs.extracted_sha }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Unzip CardScan-Android.zip and commit files to main
-        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || github.event_name == 'workflow_dispatch'
+        id: extract
         run: |
           if [ -f "CardScan-Android.zip" ]; then
             echo "Found CardScan-Android.zip — extracting into repository root..."
@@ -46,12 +51,7 @@ jobs:
             echo "Syncing extracted project from $SRC_DIR into repository root (preserving .github)..."
             rm -rf "$SRC_DIR/.github"
 
-            rsync -a --delete \
-              --exclude='.git' \
-              --exclude='.github' \
-              --exclude='_tmp_extract' \
-              --exclude='CardScan-Android.zip' \
-              "$SRC_DIR/" ./
+            rsync -a --delete               --exclude='.git'               --exclude='.github'               --exclude='_tmp_extract'               --exclude='CardScan-Android.zip'               "$SRC_DIR/" ./
 
             rm -rf _tmp_extract CardScan-Android.zip
 
@@ -62,13 +62,29 @@ jobs:
             if ! git diff --cached --quiet; then
               git commit -m "chore: extract CardScan-Android.zip into ${GITHUB_REF_NAME} [skip ci]"
               git push origin "HEAD:${GITHUB_REF_NAME}"
-              echo "Committed and pushed extracted project files to ${GITHUB_REF_NAME}."
+              NEW_SHA=$(git rev-parse HEAD)
+              echo "extracted_sha=${NEW_SHA}" >> "$GITHUB_OUTPUT"
+              echo "Committed and pushed extracted project files (${NEW_SHA}) to ${GITHUB_REF_NAME}."
             else
               echo "No file changes detected after extraction."
             fi
           else
             echo "No CardScan-Android.zip present — building existing source files in branch."
           fi
+
+  build:
+    name: Test & Build Debug/Release APKs
+    needs: unzip
+    if: always() && (needs.unzip.result == 'success' || needs.unzip.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.unzip.outputs.extracted_sha || github.sha }}
 
       - name: Locate Gradle project root
         run: |
@@ -89,13 +105,13 @@ jobs:
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           gradle-version: '8.9'
 
@@ -122,7 +138,7 @@ jobs:
 
       - name: Upload unit test report on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: CardScan-unit-test-report
           path: ${{ env.PROJECT_DIR }}/app/build/reports/tests/testDebugUnitTest/
@@ -130,31 +146,45 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: CardScan-debug-apk
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           retention-days: 30
 
       - name: Upload Release APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: CardScan-release-apk
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
           retention-days: 30
 
-      - name: Verify signed release APK on tag
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Verify & Publish Signed GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download Release APK artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: CardScan-release-apk
+          path: release-apks
+
+      - name: Verify signed release APK
         run: |
-          if ls "${{ env.PROJECT_DIR }}"/app/build/outputs/apk/release/*-unsigned.apk >/dev/null 2>&1; then
+          ls -la release-apks
+          if ls release-apks/*-unsigned.apk >/dev/null 2>&1; then
             echo "::error::Release APK is unsigned. Configure KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD secrets before tagging a release."
             exit 1
           fi
 
       - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
-            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
+            release-apks/*.apk
