@@ -3,10 +3,17 @@ package com.cardscan.app.data.parser
 import com.cardscan.app.domain.BarcodeNormalizer
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 
 /**
- * RFC-4180 compliant CSV and TSV parser with UTF-8 BOM handling and size guard.
+ * RFC-4180 compliant CSV and TSV parser with:
+ * - UTF-8 decoding + automatic Windows-1252 / ISO-8859-1 fallback
+ * - Auto-detection of semicolon (;) vs comma (,) CSV delimiters
+ * - Lenient recovery when a stray unclosed quote appears in a messy CSV
+ * - 25 MB memory safety guard
  */
 class DelimitedParser {
 
@@ -19,11 +26,16 @@ class DelimitedParser {
         inputStream: InputStream,
         delimiter: Char = ',',
     ): ParsedWorkbook {
-        val rawText = readBoundedBytes(inputStream, MAX_FILE_BYTES)
-            .toString(StandardCharsets.UTF_8)
-            .removePrefix("\uFEFF")
+        val rawBytes = readBoundedBytes(inputStream, MAX_FILE_BYTES)
+        val rawText = decodeText(rawBytes).removePrefix("\uFEFF")
 
-        val records = parseRecords(rawText, delimiter)
+        val effectiveDelimiter = if (delimiter == ',') {
+            detectDelimiter(rawText)
+        } else {
+            delimiter
+        }
+
+        val records = parseRecords(rawText, effectiveDelimiter)
             .filter { row -> row.any { it.isNotBlank() } }
 
         if (records.isEmpty()) {
@@ -62,6 +74,36 @@ class DelimitedParser {
         return ParsedWorkbook(fileName = fileName, sheets = listOf(sheet))
     }
 
+    private fun decodeText(bytes: ByteArray): String {
+        val strictUtf8 = runCatching {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        }.getOrNull()
+        if (strictUtf8 != null) return strictUtf8
+
+        val fallbackCharset = runCatching { Charset.forName("windows-1252") }
+            .getOrDefault(StandardCharsets.ISO_8859_1)
+        return String(bytes, fallbackCharset)
+    }
+
+    private fun detectDelimiter(text: String): Char {
+        val firstLine = text.lineSequence().firstOrNull { it.isNotBlank() } ?: return ','
+        var commas = 0
+        var semicolons = 0
+        var inQuotes = false
+        for (ch in firstLine) {
+            when {
+                ch == '"' -> inQuotes = !inQuotes
+                !inQuotes && ch == ',' -> commas++
+                !inQuotes && ch == ';' -> semicolons++
+            }
+        }
+        return if (semicolons > 0 && commas == 0) ';' else ','
+    }
+
     private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
         val buffer = ByteArray(8192)
         val out = ByteArrayOutputStream()
@@ -79,6 +121,16 @@ class DelimitedParser {
     }
 
     private fun parseRecords(text: String, delimiter: Char): List<List<String>> {
+        val (strictRows, endedInQuotes) = parseStrictRfc4180(text, delimiter)
+        if (!endedInQuotes) return strictRows
+        // Fallback: stray unclosed quote swallowed trailing rows — recover line-by-line
+        return text.lineSequence()
+            .filter { it.isNotEmpty() }
+            .map { parseSingleLineLenient(it, delimiter) }
+            .toList()
+    }
+
+    private fun parseStrictRfc4180(text: String, delimiter: Char): Pair<List<List<String>>, Boolean> {
         val rows = mutableListOf<List<String>>()
         var currentRow = mutableListOf<String>()
         val currentField = StringBuilder()
@@ -102,7 +154,7 @@ class DelimitedParser {
                 }
             } else {
                 when (ch) {
-                    '"' -> inQuotes = true
+                    '"' -> if (currentField.isEmpty()) inQuotes = true else currentField.append(ch)
                     delimiter -> {
                         currentRow.add(currentField.toString())
                         currentField.clear()
@@ -130,6 +182,43 @@ class DelimitedParser {
             currentRow.add(currentField.toString())
             rows.add(currentRow)
         }
-        return rows
+        return rows to inQuotes
+    }
+
+    private fun parseSingleLineLenient(line: String, delimiter: Char): List<String> {
+        val row = mutableListOf<String>()
+        val field = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        val n = line.length
+        while (i < n) {
+            val ch = line[i]
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < n && line[i + 1] == '"') {
+                        field.append('"')
+                        i += 2
+                        continue
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    field.append(ch)
+                }
+            } else {
+                when (ch) {
+                    '"' -> if (field.isEmpty()) inQuotes = true else field.append(ch)
+                    delimiter -> {
+                        row.add(field.toString())
+                        field.clear()
+                    }
+                    '\r' -> Unit
+                    else -> field.append(ch)
+                }
+            }
+            i++
+        }
+        row.add(field.toString())
+        return row
     }
 }

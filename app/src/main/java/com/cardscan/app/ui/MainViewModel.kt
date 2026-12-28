@@ -25,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -111,7 +112,7 @@ class MainViewModel(
 
     private val _pendingKeyOverrides = MutableStateFlow<Map<Pair<Long, String>, Set<String>>>(emptyMap())
     private val reindexJobs = mutableMapOf<Pair<Long, String>, Job>()
-    private var lookupJob: Job? = null
+    private val lookupQueue = Channel<Pair<String, Context?>>(Channel.UNLIMITED)
 
     private val _studioSheetName = MutableStateFlow<String?>(null)
     val studioSheetName: StateFlow<String?> = _studioSheetName.asStateFlow()
@@ -169,6 +170,24 @@ class MainViewModel(
         }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    init {
+        viewModelScope.launch {
+            for ((code, ctx) in lookupQueue) {
+                val result = repository.lookupBarcode(code)
+                _lookupResult.value = result
+                if (_showSettings.value) {
+                    _showSettings.value = false
+                }
+                if (_selectedTab.value != CardScanTab.SCAN) {
+                    _selectedTab.value = CardScanTab.SCAN
+                }
+                if (_soundEnabled.value || _hapticsEnabled.value) {
+                    playFeedback(ctx, matched = result is ScanLookupResult.Matched)
+                }
+            }
+        }
+    }
 
     fun selectTab(tab: CardScanTab) {
         if (tab != CardScanTab.SCAN) {
@@ -342,7 +361,6 @@ class MainViewModel(
         val job = viewModelScope.launch {
             _isReindexing.value = true
             try {
-                repository.saveKeyColumnsMetadata(worksheet.workbookId, worksheet.sheetName, finalKeys)
                 delay(450L)
                 repository.updateKeyColumns(worksheet.workbookId, worksheet.sheetName, finalKeys)
                 _pendingKeyOverrides.value = _pendingKeyOverrides.value - key
@@ -361,20 +379,7 @@ class MainViewModel(
         val trimmed = rawCode.trim()
         if (trimmed.isEmpty()) return
         _queryInput.value = trimmed
-        lookupJob?.cancel()
-        lookupJob = viewModelScope.launch {
-            val result = repository.lookupBarcode(trimmed)
-            _lookupResult.value = result
-            if (_showSettings.value) {
-                _showSettings.value = false
-            }
-            if (_selectedTab.value != CardScanTab.SCAN) {
-                _selectedTab.value = CardScanTab.SCAN
-            }
-            if (_soundEnabled.value || _hapticsEnabled.value) {
-                playFeedback(context, matched = result is ScanLookupResult.Matched)
-            }
-        }
+        lookupQueue.trySend(trimmed to context)
     }
 
     fun selectTemplate(workbookId: Long, sheetName: String, templateId: String) {

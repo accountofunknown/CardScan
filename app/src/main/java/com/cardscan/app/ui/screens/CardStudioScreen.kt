@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -192,6 +193,8 @@ fun CardStudioScreen(
     var showNewTemplateDialog by remember { mutableStateOf(false) }
     var newTemplateName by remember { mutableStateOf("") }
     var showRenameTemplateDialog by remember { mutableStateOf(false) }
+    var showDeleteTemplateDialog by remember { mutableStateOf(false) }
+    var pendingSwitchAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var renameTemplateText by remember { mutableStateOf("") }
     var editingLabelSlot by remember { mutableStateOf<CardSlotConfig?>(null) }
     var editingLabelText by remember { mutableStateOf("") }
@@ -223,6 +226,63 @@ fun CardStudioScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showNewTemplateDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    pendingSwitchAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { pendingSwitchAction = null },
+            title = { Text("Unsaved Layout Changes") },
+            text = { Text("Save your changes to \"${draft?.name ?: "this layout"}\" before switching?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        draft?.let { onSaveTemplate(it) }
+                        pendingSwitchAction = null
+                        action()
+                    },
+                ) {
+                    Text("Save & Switch")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { pendingSwitchAction = null }) { Text("Cancel") }
+                    TextButton(
+                        onClick = {
+                            pendingSwitchAction = null
+                            action()
+                        },
+                    ) {
+                        Text("Discard", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+        )
+    }
+
+    if (showDeleteTemplateDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteTemplateDialog = false },
+            title = { Text("Delete Layout Preset?") },
+            text = { Text("Remove \"${currentDraft.name}\" from ${activeSheet.sheetName}? Your spreadsheet data will not be affected.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteTemplateDialog = false
+                        onDeleteTemplate(currentDraft.id)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteTemplateDialog = false }) { Text("Cancel") }
             },
         )
     }
@@ -318,6 +378,14 @@ fun CardStudioScreen(
     }
 
     val currentDraft = draft ?: return
+    val hasUnsavedChanges = currentDraft != persistedTemplate
+    fun guardedNavigate(action: () -> Unit) {
+        if (hasUnsavedChanges) {
+            pendingSwitchAction = action
+        } else {
+            action()
+        }
+    }
 
     val sortedSlots = remember(currentDraft.slots) {
         currentDraft.slots.sortedBy { it.order }
@@ -349,12 +417,19 @@ fun CardStudioScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Text(
-                            text = "Manage sheets",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.clickable(onClick = onManageSheets),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable { guardedNavigate(onManageSheets) }
+                                .padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Manage sheets",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -364,7 +439,7 @@ fun CardStudioScreen(
                             CardScanFilterChip(
                                 label = ws.sheetName,
                                 selected = ws.sheetName == activeSheet.sheetName,
-                                onClick = { onSelectSheet(ws.sheetName) },
+                                onClick = { if (ws.sheetName != activeSheet.sheetName) guardedNavigate { onSelectSheet(ws.sheetName) } },
                             )
                         }
                     }
@@ -389,10 +464,13 @@ fun CardStudioScreen(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.clickable {
-                                    renameTemplateText = currentDraft.name
-                                    showRenameTemplateDialog = true
-                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        renameTemplateText = currentDraft.name
+                                        showRenameTemplateDialog = true
+                                    }
+                                    .padding(horizontal = 6.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Edit,
@@ -410,7 +488,10 @@ fun CardStudioScreen(
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.clickable { onDeleteTemplate(currentDraft.id) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clickable { showDeleteTemplateDialog = true }
+                                        .padding(horizontal = 6.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.DeleteOutline,
@@ -435,7 +516,7 @@ fun CardStudioScreen(
                             CardScanFilterChip(
                                 label = if (tpl.id == currentDraft.id) currentDraft.name else tpl.name,
                                 selected = isSelected,
-                                onClick = { onSelectTemplate(tpl.workbookId, tpl.sheetName, tpl.id) },
+                                onClick = { if (tpl.id != currentDraft.id) guardedNavigate { onSelectTemplate(tpl.workbookId, tpl.sheetName, tpl.id) } },
                             )
                         }
                         CardScanFilterChip(
@@ -734,7 +815,6 @@ fun CardStudioScreen(
         }
 
         item(key = "save_layout_btn", contentType = "footer") {
-            val hasUnsavedChanges = currentDraft != persistedTemplate
             Button(
                 onClick = { onSaveTemplate(currentDraft) },
                 modifier = Modifier

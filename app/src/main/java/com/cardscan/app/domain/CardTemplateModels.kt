@@ -213,3 +213,43 @@ object DefaultTemplateBuilder {
         )
     }
 }
+
+/**
+ * Migrates an existing user-customized CardTemplate when an updated version of the
+ * same spreadsheet is re-imported, preserving styling, section order, and slot roles
+ * while gracefully dropping removed columns and appending newly added columns.
+ */
+object TemplateMigrator {
+    fun migrateTemplateForUpdatedColumns(
+        existing: CardTemplate,
+        newId: String,
+        newWorkbookId: Long,
+        newColumns: List<String>,
+    ): CardTemplate {
+        val columnSet = newColumns.toSet()
+        val retainedSlots = existing.slots
+            .filter { it.columnName in columnSet }
+            .sortedBy { it.order }
+        val retainedNames = retainedSlots.map { it.columnName }.toSet()
+        val addedSlots = newColumns
+            .filter { it !in retainedNames }
+            .map { col ->
+                CardSlotConfig(
+                    columnName = col,
+                    displayLabel = col,
+                    role = SlotRole.TWO_COL_SPEC,
+                    visible = true,
+                    highlighted = false,
+                    order = 0,
+                )
+            }
+        val mergedSlots = (retainedSlots + addedSlots).mapIndexed { idx, slot ->
+            slot.copy(order = idx)
+        }
+        return existing.copy(
+            id = newId,
+            workbookId = newWorkbookId,
+            slots = mergedSlots,
+        )
+    }
+}

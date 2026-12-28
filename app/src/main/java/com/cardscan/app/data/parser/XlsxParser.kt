@@ -6,21 +6,40 @@ import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 import java.util.zip.ZipInputStream
 import javax.xml.XMLConstants
 import javax.xml.parsers.SAXParserFactory
+import kotlin.math.floor
+import kotlin.math.roundToLong
 
 /**
  * Pure-Kotlin, zero-external-dependency streaming OOXML (.xlsx) parser.
- * Hardened against XXE entity expansion and oversized zip-bomb entries.
+ * Supports xl/styles.xml date & zero-padded number formats, and is hardened
+ * against XXE entity expansion and oversized zip-bomb entries.
  */
 class XlsxParser {
 
     companion object {
         private const val MAX_ENTRY_BYTES = 25 * 1024 * 1024 // 25 MB per XML entry
         private const val MAX_TOTAL_BYTES = 60 * 1024 * 1024 // 60 MB total uncompressed XML
+        private val BUILTIN_DATE_FMT_IDS = setOf(14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47)
+        private val PURE_ZERO_FORMAT_REGEX = Regex("^0+$")
     }
+
+    private data class StylesInfo(
+        val customNumFmts: Map<Int, String> = emptyMap(),
+        val xfNumFmtIds: List<Int> = emptyList(),
+    )
+
+    private data class CellValue(
+        val text: String,
+        val isNumeric: Boolean,
+        val styleIndex: Int?,
+    )
 
     fun parse(fileName: String, inputStream: InputStream): ParsedWorkbook {
         val entries = mutableMapOf<String, ByteArray>()
@@ -35,6 +54,7 @@ class XlsxParser {
                     val isRelevant = lowerName == "xl/workbook.xml" ||
                         lowerName == "xl/_rels/workbook.xml.rels" ||
                         lowerName == "xl/sharedstrings.xml" ||
+                        lowerName == "xl/styles.xml" ||
                         (lowerName.startsWith("xl/worksheets/") && lowerName.endsWith(".xml"))
 
                     if (isRelevant) {
@@ -55,6 +75,10 @@ class XlsxParser {
             ?.let { parseSharedStrings(it) }
             ?: emptyList()
 
+        val stylesInfo = entries["xl/styles.xml"]
+            ?.let { parseStyles(it) }
+            ?: StylesInfo()
+
         val relMap = entries["xl/_rels/workbook.xml.rels"]
             ?.let { parseRelationships(it) }
             ?: emptyMap()
@@ -71,7 +95,7 @@ class XlsxParser {
             val sheetBytes = entries[descriptor.targetPath.lowercase(Locale.ROOT)] ?: continue
             val rawRows = parseWorksheet(sheetBytes, sharedStrings)
             val nonEmptyRows = rawRows.filter { (_, cells) ->
-                cells.values.any { it.isNotBlank() }
+                cells.values.any { it.text.isNotBlank() }
             }
             if (nonEmptyRows.isEmpty()) continue
 
@@ -82,7 +106,7 @@ class XlsxParser {
             )
             val seenNames = mutableMapOf<String, Int>()
             val headers = (0..maxCol).map { colIndex ->
-                val baseName = headerRow[colIndex]?.trim().orEmpty().ifEmpty { "Column_${colIndex + 1}" }
+                val baseName = headerRow[colIndex]?.text?.trim().orEmpty().ifEmpty { "Column_${colIndex + 1}" }
                 val count = seenNames.getOrDefault(baseName, 0)
                 seenNames[baseName] = count + 1
                 if (count == 0) baseName else "${baseName}_${count + 1}"
@@ -91,7 +115,12 @@ class XlsxParser {
             val dataRows = nonEmptyRows.drop(1).map { (excelRowNum, cellMap) ->
                 val values = LinkedHashMap<String, String>(headers.size)
                 headers.forEachIndexed { colIndex, header ->
-                    values[header] = cellMap[colIndex]?.let { BarcodeNormalizer.cleanCellValue(it) }.orEmpty()
+                    val cell = cellMap[colIndex]
+                    values[header] = if (cell != null) {
+                        formatCellValue(cell, stylesInfo)
+                    } else {
+                        ""
+                    }
                 }
                 ParsedRow(rowNumber = excelRowNum, values = values)
             }.filter { row -> row.values.values.any { it.isNotBlank() } }
@@ -105,6 +134,104 @@ class XlsxParser {
         }
 
         return ParsedWorkbook(fileName = fileName, sheets = parsedSheets)
+    }
+
+    private fun formatCellValue(cell: CellValue, styles: StylesInfo): String {
+        if (!cell.isNumeric) {
+            return cell.text.trim()
+        }
+        val numFmtId = cell.styleIndex?.let { styles.xfNumFmtIds.getOrNull(it) }
+        val customCode = numFmtId?.let { styles.customNumFmts[it] }
+
+        // 1. Excel Date formatting
+        if (numFmtId != null && isDateFormat(numFmtId, customCode)) {
+            val serial = cell.text.trim().toDoubleOrNull()
+            if (serial != null && serial >= 1.0 && serial <= 2958465.0) {
+                return formatExcelSerialDate(serial)
+            }
+        }
+
+        // 2. Custom zero-padded numeric formats (e.g. "0000000000000")
+        if (customCode != null) {
+            val primarySection = customCode.substringBefore(';').trim()
+            if (PURE_ZERO_FORMAT_REGEX.matches(primarySection)) {
+                val cleaned = BarcodeNormalizer.cleanCellValue(cell.text, isNumericCell = true)
+                if (cleaned.all { it.isDigit() }) {
+                    return cleaned.padStart(primarySection.length, '0')
+                }
+            }
+        }
+
+        return BarcodeNormalizer.cleanCellValue(cell.text, isNumericCell = true)
+    }
+
+    private fun isDateFormat(numFmtId: Int, customCode: String?): Boolean {
+        if (numFmtId in BUILTIN_DATE_FMT_IDS) return true
+        if (customCode.isNullOrBlank()) return false
+        // Strip quoted literals and bracketed color/locale tokens like [$-409]
+        val stripped = customCode
+            .replace(Regex("\"[^\"]*\""), "")
+            .replace(Regex("\[[^\]]*\]"), "")
+            .lowercase(Locale.ROOT)
+        return stripped.contains("yy") || stripped.contains("dd") ||
+            (stripped.contains("m") && (stripped.contains("/") || stripped.contains("-")))
+    }
+
+    private fun formatExcelSerialDate(serial: Double): String {
+        val wholeDays = floor(serial).toInt()
+        val fracDay = serial - wholeDays
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US)
+        // Excel 1900 date system epoch (1899-12-30 compensates for Excel's 1900-02-29 leap-year bug)
+        cal.set(1899, Calendar.DECEMBER, 30, 0, 0, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        cal.add(Calendar.DAY_OF_YEAR, wholeDays)
+        val hasTime = fracDay > 0.0001
+        if (hasTime) {
+            val totalSeconds = (fracDay * 86400.0).roundToLong().toInt()
+            cal.add(Calendar.SECOND, totalSeconds)
+        }
+        val pattern = if (hasTime) "yyyy-MM-dd HH:mm" else "yyyy-MM-dd"
+        val fmt = SimpleDateFormat(pattern, Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(cal.time)
+    }
+
+    private fun parseStyles(bytes: ByteArray): StylesInfo {
+        val customFmts = mutableMapOf<Int, String>()
+        val xfNumFmtIds = mutableListOf<Int>()
+        val parser = createSecureSaxParser()
+        runCatching {
+            parser.parse(
+                ByteArrayInputStream(bytes),
+                object : DefaultHandler() {
+                    private var inCellXfs = false
+
+                    override fun startElement(uri: String?, localName: String?, qName: String, attributes: Attributes) {
+                        when (qName.substringAfter(':')) {
+                            "numFmt" -> {
+                                val id = attributes.getValue("numFmtId")?.toIntOrNull()
+                                val code = attributes.getValue("formatCode")
+                                if (id != null && code != null) {
+                                    customFmts[id] = code
+                                }
+                            }
+                            "cellXfs" -> inCellXfs = true
+                            "xf" -> if (inCellXfs) {
+                                val fmtId = attributes.getValue("numFmtId")?.toIntOrNull() ?: 0
+                                xfNumFmtIds.add(fmtId)
+                            }
+                        }
+                    }
+
+                    override fun endElement(uri: String?, localName: String?, qName: String) {
+                        if (qName.substringAfter(':') == "cellXfs") {
+                            inCellXfs = false
+                        }
+                    }
+                }
+            )
+        }
+        return StylesInfo(customNumFmts = customFmts, xfNumFmtIds = xfNumFmtIds)
     }
 
     private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
@@ -219,16 +346,17 @@ class XlsxParser {
         return sheets
     }
 
-    private fun parseWorksheet(bytes: ByteArray, sharedStrings: List<String>): List<Pair<Int, Map<Int, String>>> {
-        val rows = mutableListOf<Pair<Int, Map<Int, String>>>()
+    private fun parseWorksheet(bytes: ByteArray, sharedStrings: List<String>): List<Pair<Int, Map<Int, CellValue>>> {
+        val rows = mutableListOf<Pair<Int, Map<Int, CellValue>>>()
         val parser = createSecureSaxParser()
         parser.parse(
             ByteArrayInputStream(bytes),
             object : DefaultHandler() {
                 private var currentRowNum = 0
-                private var currentRowCells = mutableMapOf<Int, String>()
+                private var currentRowCells = mutableMapOf<Int, CellValue>()
                 private var currentColIndex = -1
                 private var currentCellType = ""
+                private var currentStyleIndex: Int? = null
                 private var inValue = false
                 private var inInlineText = false
                 private val valueBuffer = StringBuilder()
@@ -248,6 +376,7 @@ class XlsxParser {
                                 currentColIndex + 1
                             }
                             currentCellType = attributes.getValue("t") ?: ""
+                            currentStyleIndex = attributes.getValue("s")?.toIntOrNull()
                             valueBuffer.clear()
                         }
                         "v" -> inValue = true
@@ -268,6 +397,7 @@ class XlsxParser {
                         "c" -> {
                             if (currentColIndex >= 0) {
                                 val raw = valueBuffer.toString()
+                                val isNumeric = currentCellType.isEmpty() || currentCellType == "n"
                                 val resolved = when (currentCellType) {
                                     "s" -> raw.trim().toIntOrNull()?.let { sharedStrings.getOrNull(it) }.orEmpty()
                                     "b" -> if (raw.trim() == "1") "TRUE" else "FALSE"
@@ -275,7 +405,11 @@ class XlsxParser {
                                     else -> raw
                                 }
                                 if (resolved.isNotEmpty()) {
-                                    currentRowCells[currentColIndex] = resolved
+                                    currentRowCells[currentColIndex] = CellValue(
+                                        text = resolved,
+                                        isNumeric = isNumeric,
+                                        styleIndex = currentStyleIndex,
+                                    )
                                 }
                             }
                         }

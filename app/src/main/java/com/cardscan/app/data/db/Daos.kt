@@ -17,6 +17,9 @@ interface WorkbookDao {
     @Query("SELECT * FROM workbooks ORDER BY importedAt DESC LIMIT 1")
     suspend fun getLatestWorkbook(): WorkbookEntity?
 
+    @Query("SELECT * FROM workbooks WHERE fileName = :fileName ORDER BY importedAt DESC LIMIT 1")
+    suspend fun getWorkbookByFileName(fileName: String): WorkbookEntity?
+
     @Query("UPDATE workbooks SET isSelected = 0")
     suspend fun clearSelection()
 
@@ -118,7 +121,7 @@ interface CardTemplateDao {
 
 @Dao
 interface ScanLogDao {
-    @Query("SELECT * FROM scan_logs ORDER BY scannedAt DESC LIMIT 500")
+    @Query("SELECT * FROM scan_logs ORDER BY scannedAt DESC")
     fun observeLogs(): Flow<List<ScanLogEntity>>
 
     @Insert

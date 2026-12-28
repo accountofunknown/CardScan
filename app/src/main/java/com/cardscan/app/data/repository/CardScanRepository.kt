@@ -19,6 +19,7 @@ import com.cardscan.app.domain.MatchedRow
 import com.cardscan.app.domain.ScanLogRecord
 import com.cardscan.app.domain.ScanLookupResult
 import com.cardscan.app.domain.SlotRole
+import com.cardscan.app.domain.TemplateMigrator
 import com.cardscan.app.domain.WorkbookSummary
 import com.cardscan.app.domain.WorksheetInfo
 import kotlinx.coroutines.Dispatchers
@@ -106,6 +107,25 @@ class CardScanRepository(
         val totalRows = parsed.sheets.sumOf { it.rows.size }
 
         db.withTransaction {
+            // Snapshot custom templates if re-importing an updated version of the same workbook
+            val previousWorkbook = db.workbookDao().getWorkbookByFileName(parsed.fileName)
+            val previousTemplatesBySheet = if (previousWorkbook != null) {
+                parsed.sheets.associate { sheet ->
+                    val existing = db.cardTemplateDao().getTemplatesForSheet(previousWorkbook.id, sheet.name)
+                        .mapNotNull { entity ->
+                            runCatching {
+                                json.decodeFromString<CardTemplate>(entity.configJson) to entity.isSelected
+                            }.getOrNull()
+                        }
+                    sheet.name to existing
+                }
+            } else {
+                emptyMap()
+            }
+            if (previousWorkbook != null) {
+                db.workbookDao().deleteWorkbook(previousWorkbook.id)
+            }
+
             db.workbookDao().clearSelection()
             val workbookId = db.workbookDao().insertWorkbook(
                 WorkbookEntity(
@@ -167,41 +187,64 @@ class CardScanRepository(
                     }
                 }
 
-                val standardTemplate = DefaultTemplateBuilder.buildDefault(
-                    id = UUID.randomUUID().toString(),
-                    workbookId = workbookId,
-                    sheetName = sheet.name,
-                    templateName = "Standard Card",
-                    columns = sheet.headers,
-                    keyColumns = sheet.suggestedKeyColumns,
-                )
-                val compactTemplate = standardTemplate.copy(
-                    id = UUID.randomUUID().toString(),
-                    name = "Compact Label",
-                    density = CardDensity.COMPACT,
-                )
-                db.cardTemplateDao().upsertTemplate(
-                    CardTemplateEntity(
-                        id = standardTemplate.id,
+                val migratedTemplates = previousTemplatesBySheet[sheet.name].orEmpty()
+                if (migratedTemplates.isNotEmpty()) {
+                    migratedTemplates.forEachIndexed { idx, (oldTemplate, wasSelected) ->
+                        val migrated = TemplateMigrator.migrateTemplateForUpdatedColumns(
+                            existing = oldTemplate,
+                            newId = UUID.randomUUID().toString(),
+                            newWorkbookId = workbookId,
+                            newColumns = sheet.headers,
+                        )
+                        db.cardTemplateDao().upsertTemplate(
+                            CardTemplateEntity(
+                                id = migrated.id,
+                                workbookId = workbookId,
+                                sheetName = sheet.name,
+                                name = migrated.name,
+                                isSelected = wasSelected || (idx == 0 && migratedTemplates.none { it.second }),
+                                configJson = json.encodeToString(migrated),
+                                updatedAt = now + (migratedTemplates.size - idx),
+                            )
+                        )
+                    }
+                } else {
+                    val standardTemplate = DefaultTemplateBuilder.buildDefault(
+                        id = UUID.randomUUID().toString(),
                         workbookId = workbookId,
                         sheetName = sheet.name,
-                        name = standardTemplate.name,
-                        isSelected = true,
-                        configJson = json.encodeToString(standardTemplate),
-                        updatedAt = now + 1,
+                        templateName = "Standard Card",
+                        columns = sheet.headers,
+                        keyColumns = sheet.suggestedKeyColumns,
                     )
-                )
-                db.cardTemplateDao().upsertTemplate(
-                    CardTemplateEntity(
-                        id = compactTemplate.id,
-                        workbookId = workbookId,
-                        sheetName = sheet.name,
-                        name = compactTemplate.name,
-                        isSelected = false,
-                        configJson = json.encodeToString(compactTemplate),
-                        updatedAt = now,
+                    val compactTemplate = standardTemplate.copy(
+                        id = UUID.randomUUID().toString(),
+                        name = "Compact Label",
+                        density = CardDensity.COMPACT,
                     )
-                )
+                    db.cardTemplateDao().upsertTemplate(
+                        CardTemplateEntity(
+                            id = standardTemplate.id,
+                            workbookId = workbookId,
+                            sheetName = sheet.name,
+                            name = standardTemplate.name,
+                            isSelected = true,
+                            configJson = json.encodeToString(standardTemplate),
+                            updatedAt = now + 1,
+                        )
+                    )
+                    db.cardTemplateDao().upsertTemplate(
+                        CardTemplateEntity(
+                            id = compactTemplate.id,
+                            workbookId = workbookId,
+                            sheetName = sheet.name,
+                            name = compactTemplate.name,
+                            isSelected = false,
+                            configJson = json.encodeToString(compactTemplate),
+                            updatedAt = now,
+                        )
+                    )
+                }
             }
             workbookId
         }
@@ -230,29 +273,13 @@ class CardScanRepository(
             db.worksheetDao().setWorksheetActive(workbookId, sheetName, active)
         }
 
-    suspend fun saveKeyColumnsMetadata(workbookId: Long, sheetName: String, newKeyColumns: Set<String>) =
-        withContext(Dispatchers.IO) {
-            val safeKeys = newKeyColumns.ifEmpty { return@withContext }
-            db.worksheetDao().updateKeyColumns(
-                workbookId = workbookId,
-                sheetName = sheetName,
-                keyColumnsJson = json.encodeToString(safeKeys.toList()),
-            )
-        }
-
     suspend fun updateKeyColumns(workbookId: Long, sheetName: String, newKeyColumns: Set<String>) =
         withContext(Dispatchers.IO) {
             val safeKeys = newKeyColumns.ifEmpty { return@withContext }
             val ctx = currentCoroutineContext()
-            // 1. Save metadata immediately so UI/DB reflect selection in <5ms
-            db.worksheetDao().updateKeyColumns(
-                workbookId = workbookId,
-                sheetName = sheetName,
-                keyColumnsJson = json.encodeToString(safeKeys.toList()),
-            )
             ctx.ensureActive()
 
-            // 2. Stream sheet rows in 1,000-row pages so huge spreadsheets never spike heap memory
+            // 1. Stream sheet rows in 1,000-row pages so huge spreadsheets never spike heap memory
             val entries = ArrayList<BarcodeIndexEntity>()
             var lastRowId = 0L
             while (true) {
@@ -284,8 +311,13 @@ class CardScanRepository(
             }
             ctx.ensureActive()
 
-            // 3. Swap indexes quickly in one transaction
+            // 2. Commit key-column metadata and rebuilt indexes atomically in one transaction
             db.withTransaction {
+                db.worksheetDao().updateKeyColumns(
+                    workbookId = workbookId,
+                    sheetName = sheetName,
+                    keyColumnsJson = json.encodeToString(safeKeys.toList()),
+                )
                 db.sheetRowDao().deleteBarcodeIndexesForSheet(workbookId, sheetName)
                 entries.chunked(1000).forEach { chunk ->
                     db.sheetRowDao().insertBarcodeIndexes(chunk)

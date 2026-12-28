@@ -39,4 +39,11 @@ class BarcodeNormalizerTest {
             Locale.setDefault(previous)
         }
     }
+
+    @Test
+    fun preservesAlphanumericLotCodesLike12E4() {
+        assertEquals("12E4", BarcodeNormalizer.cleanCellValue("12E4"))
+        assertEquals("100E2", BarcodeNormalizer.cleanCellValue("100E2"))
+        assertEquals("12E4", BarcodeNormalizer.canonicalKey("12e4"))
+    }
 }

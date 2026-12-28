@@ -168,4 +168,25 @@ class XlsxParserTest {
         assertEquals("Receiving_Dock", workbook.sheets[1].name)
         assertEquals("001234567890", workbook.sheets[1].rows[0].values["UPC_Code"])
     }
+
+    @Test
+    fun formatsExcelDatesAndZeroPaddedNumbersFromStylesXml() {
+        val baos = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(baos).use { zos ->
+            fun add(name: String, body: String) {
+                zos.putNextEntry(java.util.zip.ZipEntry(name))
+                zos.write(body.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            add("xl/workbook.xml", """<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Dates" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+            add("xl/_rels/workbook.xml.rels", """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""")
+            add("xl/styles.xml", """<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="00000000"/></numFmts><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/></cellXfs></styleSheet>""")
+            add("xl/worksheets/sheet1.xml", """<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Code</t></is></c><c r="B1" t="inlineStr"><is><t>Expiry</t></is></c><c r="C1" t="inlineStr"><is><t>Lot</t></is></c></row><row r="2"><c r="A2" s="2"><v>12345</v></c><c r="B2" s="1"><v>46388</v></c><c r="C2" t="inlineStr"><is><t>12E4</t></is></c></row></sheetData></worksheet>""")
+        }
+        val wb = com.cardscan.app.data.parser.XlsxParser().parse("styled.xlsx", java.io.ByteArrayInputStream(baos.toByteArray()))
+        val row = wb.sheets.first().rows.first().values
+        org.junit.Assert.assertEquals("00012345", row["Code"])
+        org.junit.Assert.assertEquals("2027-01-01", row["Expiry"])
+        org.junit.Assert.assertEquals("12E4", row["Lot"])
+    }
 }

@@ -49,7 +49,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -97,8 +96,7 @@ fun CameraScannerViewport(
     val latestOnBarcodeDetected by rememberUpdatedState(onBarcodeDetected)
 
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var lastScannedValue by remember { mutableStateOf("") }
-    var lastScannedTime by remember { mutableLongStateOf(0L) }
+    val recentScanTimes = remember { mutableMapOf<String, Long>() }
 
     LaunchedEffect(boundCamera, torchEnabled) {
         boundCamera?.cameraControl?.enableTorch(torchEnabled)
@@ -122,10 +120,13 @@ fun CameraScannerViewport(
                     onCameraBound = { boundCamera = it },
                     onBarcodeRaw = { rawValue ->
                         val now = System.currentTimeMillis()
-                        val cooldownMs = 2000L
-                        if (rawValue != lastScannedValue || now - lastScannedTime > cooldownMs) {
-                            lastScannedValue = rawValue
-                            lastScannedTime = now
+                        val cooldownMs = 3500L
+                        val lastTime = recentScanTimes[rawValue] ?: 0L
+                        if (now - lastTime > cooldownMs) {
+                            recentScanTimes[rawValue] = now
+                            if (recentScanTimes.size > 64) {
+                                recentScanTimes.entries.removeAll { now - it.value > 60_000L }
+                            }
                             latestOnBarcodeDetected(rawValue)
                             if (!latestContinuous) {
                                 latestOnToggleScanning()

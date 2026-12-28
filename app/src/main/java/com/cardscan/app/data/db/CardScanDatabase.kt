@@ -32,7 +32,6 @@ abstract class CardScanDatabase : RoomDatabase() {
                 "cardscan.db",
             )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                .fallbackToDestructiveMigration()
                 .build()
     }
 }

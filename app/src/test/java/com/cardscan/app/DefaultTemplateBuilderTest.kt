@@ -129,4 +129,28 @@ class DefaultTemplateBuilderTest {
         assertTrue(legacy.sectionStyles.isEmpty())
         assertFalse(customized.useSemanticBannerColor)
     }
+
+    @Test
+    fun migratesCustomTemplateWhenColumnsChangeOnReimport() {
+        val original = DefaultTemplateBuilder.buildDefault(
+            id = "tpl-old",
+            workbookId = 1L,
+            sheetName = "Stock",
+            templateName = "Warehouse Custom",
+            columns = listOf("SKU", "Item_Name", "Obsolete_Col"),
+            keyColumns = setOf("SKU"),
+        ).copy(accentHex = 0xFF005D42)
+
+        val migrated = com.cardscan.app.domain.TemplateMigrator.migrateTemplateForUpdatedColumns(
+            existing = original,
+            newId = "tpl-new",
+            newWorkbookId = 2L,
+            newColumns = listOf("SKU", "Item_Name", "Bin_Location"),
+        )
+
+        org.junit.Assert.assertEquals("Warehouse Custom", migrated.name)
+        org.junit.Assert.assertEquals(2L, migrated.workbookId)
+        org.junit.Assert.assertEquals(0xFF005D42, migrated.accentHex)
+        org.junit.Assert.assertEquals(listOf("SKU", "Item_Name", "Bin_Location"), migrated.slots.map { it.columnName })
+    }
 }

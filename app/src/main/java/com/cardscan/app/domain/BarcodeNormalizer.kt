@@ -9,19 +9,32 @@ import java.util.Locale
  */
 object BarcodeNormalizer {
 
-    private val scientificNotationRegex = Regex("^[+-]?\\d+(\\.\\d+)?[eE][+-]?\\d+$")
-    private val trailingZeroDecimalRegex = Regex("^(\\d+)\\.0+$")
+    // Full scientific notation (safe for typed Excel numeric cells)
+    private val numericScientificRegex = Regex("^[+-]?\d+(\.\d+)?[eE][+-]?\d+$")
+    // Strict Excel CSV scientific notation (requires decimal point & exponent >= 7 so codes like 12E4 stay untouched)
+    private val excelCsvScientificRegex = Regex("^[+-]?\d+\.\d+[eE]\+?(\d+)$")
+    private val trailingZeroDecimalRegex = Regex("^(\d+)\.0+$")
 
     /**
      * Cleans raw cell values from spreadsheets:
      * - Trims leading/trailing whitespace
-     * - Expands Excel scientific notation (e.g. 8.901425004812E11 -> 8901425004812)
+     * - Expands Excel scientific notation on numeric cells (or long decimal exponents like 8.901425004812E12)
+     *   without corrupting alphanumeric lot/SKU codes like "12E4"
      * - Strips redundant ".0" suffix on integer-like numeric cells
      */
-    fun cleanCellValue(raw: String?): String {
+    fun cleanCellValue(raw: String?, isNumericCell: Boolean = false): String {
         if (raw.isNullOrBlank()) return ""
         val trimmed = raw.trim()
-        if (scientificNotationRegex.matches(trimmed)) {
+
+        val shouldExpandScientific = if (isNumericCell) {
+            numericScientificRegex.matches(trimmed)
+        } else {
+            val match = excelCsvScientificRegex.matchEntire(trimmed)
+            val exp = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+            exp != null && exp >= 7
+        }
+
+        if (shouldExpandScientific) {
             return runCatching {
                 val bd = BigDecimal(trimmed)
                 if (bd.scale() in -30..30 && bd.precision() <= 40) {
@@ -31,6 +44,7 @@ object BarcodeNormalizer {
                 }
             }.getOrDefault(trimmed)
         }
+
         val decimalMatch = trailingZeroDecimalRegex.matchEntire(trimmed)
         if (decimalMatch != null) {
             return decimalMatch.groupValues[1]
@@ -39,7 +53,7 @@ object BarcodeNormalizer {
     }
 
     /**
-     * Produces the canonical lookup key (uppercase, trimmed, cleaned).
+     * Produces the canonical lookup key (uppercase, trimmed, cleaned, locale-independent).
      */
     fun canonicalKey(raw: String?): String = cleanCellValue(raw).uppercase(Locale.ROOT)
 
