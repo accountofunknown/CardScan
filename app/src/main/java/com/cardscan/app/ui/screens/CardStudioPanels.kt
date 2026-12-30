@@ -209,12 +209,12 @@ internal fun ColorsPanel(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Auto-Color Banner by Status",
+                        text = "Auto-Color Banner by Value",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = "Green/Amber/Red for status text; turn off to force your accent or section color",
+                        text = "Same banner value gets the same color; different values each get a unique color",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

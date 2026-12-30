@@ -53,8 +53,8 @@ import com.cardscan.app.domain.CardSectionStyle
 import com.cardscan.app.domain.CardSlotConfig
 import com.cardscan.app.domain.CardTemplate
 import com.cardscan.app.domain.CardTextAlign
+import com.cardscan.app.domain.BannerColorResolver
 import com.cardscan.app.domain.SlotRole
-import com.cardscan.app.ui.theme.CardScanThemeTokens
 import com.cardscan.app.ui.theme.MonoLargeStyle
 import com.cardscan.app.ui.theme.MonoSmallStyle
 import java.text.SimpleDateFormat
@@ -71,7 +71,6 @@ fun DataResultCard(
     modifier: Modifier = Modifier,
     onCopyCard: (() -> Unit)? = null,
 ) {
-    val semantic = CardScanThemeTokens.semantic
     val baseScale = template.fontScale.multiplier
     val isCompact = template.density == CardDensity.COMPACT
     val cardPadding = (if (isCompact) (template.paddingDp - 4).coerceAtLeast(6) else template.paddingDp).dp
@@ -114,16 +113,14 @@ fun DataResultCard(
     val specSlots = groupedSlots.specSlots
     val fullRowSlots = groupedSlots.fullRowSlots
 
-    val bannerText = bannerSlot?.let { rowValues[it.columnName] }.orEmpty().ifBlank { "MATCHED" }
+    val rawBannerValue = bannerSlot?.let { rowValues[it.columnName] }.orEmpty().trim()
+    val bannerText = rawBannerValue.ifBlank { "MATCHED" }
     val bannerStyle = template.topBannerStyle
-    val computedBannerBg = if (template.useSemanticBannerColor) {
-        resolveSemanticBannerColor(
-            bannerValue = bannerText,
-            defaultAccent = accentColor,
-            success = semantic.success,
-            warning = semantic.warning,
-            error = MaterialTheme.colorScheme.error,
-        )
+    val valueBannerColor = remember(rawBannerValue) {
+        BannerColorResolver.colorForValueOrNull(rawBannerValue)?.let(::Color)
+    }
+    val computedBannerBg = if (template.useSemanticBannerColor && valueBannerColor != null) {
+        valueBannerColor
     } else {
         accentColor
     }
@@ -802,26 +799,6 @@ private fun CardTextAlign.toHorizontalAlignment(): Alignment.Horizontal = when (
 
 private fun autoContrastColor(background: Color): Color =
     if (background.luminance() > 0.5f) Color(0xFF1B1C1B) else Color(0xFFFFFFFF)
-
-private val BannerSuccessKeywords = listOf("ready", "dispatch", "ok", "matched", "in stock", "active", "approved", "verified")
-private val BannerWarningKeywords = listOf("hold", "pending", "low", "review", "wait", "backorder", "quarantine")
-private val BannerErrorKeywords = listOf("error", "missing", "rtv", "damage", "reject", "expired", "out of stock", "blocked")
-
-private fun resolveSemanticBannerColor(
-    bannerValue: String,
-    defaultAccent: Color,
-    success: Color,
-    warning: Color,
-    error: Color,
-): Color {
-    val lower = bannerValue.lowercase(Locale.ROOT)
-    return when {
-        BannerSuccessKeywords.any { lower.contains(it) } -> success
-        BannerWarningKeywords.any { lower.contains(it) } -> warning
-        BannerErrorKeywords.any { lower.contains(it) } -> error
-        else -> defaultAccent
-    }
-}
 
 private data class GroupedCardSlots(
     val bannerSlot: CardSlotConfig?,
