@@ -131,8 +131,8 @@ fun CardStudioScreen(
     onSaveTemplate: (CardTemplate) -> Unit,
     onCreateTemplate: (WorksheetInfo, String) -> Unit,
     onDeleteTemplate: (String) -> Unit,
-    onLoadDistinctColumnValues: suspend (Long, String, String) -> List<String> = { _, _, _ -> emptyList() },
     modifier: Modifier = Modifier,
+    onLoadDistinctColumnValues: suspend (Long, String, String) -> List<String> = { _, _, _ -> emptyList() },
 ) {
     if (worksheets.isEmpty()) {
         Box(
