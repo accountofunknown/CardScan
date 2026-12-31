@@ -24,6 +24,21 @@ object BannerColorResolver {
     }
 
     /**
+     * Resolves the Top Banner color for [value]: uses the user's custom color in
+     * [customValueColors] if one is configured for the exact trimmed value, otherwise
+     * falls back to the deterministic unique color from [colorForValue].
+     * Returns `null` when [value] is blank.
+     */
+    fun resolveBannerColor(
+        value: String,
+        customValueColors: Map<String, Long> = emptyMap(),
+    ): Long? {
+        val normalized = value.trim()
+        if (normalized.isEmpty()) return null
+        return customValueColors[normalized] ?: colorForValue(normalized)
+    }
+
+    /**
      * Deterministically computes a vivid, accessible `0xFFRRGGBB` banner color for [value].
      * Identical trimmed strings always produce the exact same ARGB color.
      */

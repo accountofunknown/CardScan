@@ -119,6 +119,7 @@ fun CardStudioScreen(
     onSaveTemplate: (CardTemplate) -> Unit,
     onCreateTemplate: (WorksheetInfo, String) -> Unit,
     onDeleteTemplate: (String) -> Unit,
+    onLoadDistinctColumnValues: suspend (Long, String, String) -> List<String> = { _, _, _ -> emptyList() },
     modifier: Modifier = Modifier,
 ) {
     if (worksheets.isEmpty()) {
@@ -180,6 +181,93 @@ fun CardStudioScreen(
     var editingLabelSlot by remember { mutableStateOf<CardSlotConfig?>(null) }
     var editingLabelText by remember { mutableStateOf("") }
     var colorPickerRequest by remember { mutableStateOf<ColorPickerRequest?>(null) }
+    var showAddBannerValueDialog by remember { mutableStateOf(false) }
+    var newBannerValueText by remember { mutableStateOf("") }
+
+    val activeBannerColumnName = remember(draft?.slots) {
+        draft?.slots
+            ?.filter { it.visible && it.role == SlotRole.TOP_BANNER }
+            ?.minByOrNull { it.order }
+            ?.columnName
+    }
+    var sheetBannerValues by remember(activeSheet.workbookId, activeSheet.sheetName, activeBannerColumnName) {
+        mutableStateOf<List<String>>(emptyList())
+    }
+    LaunchedEffect(activeSheet.workbookId, activeSheet.sheetName, activeBannerColumnName) {
+        sheetBannerValues = if (activeBannerColumnName != null) {
+            onLoadDistinctColumnValues(activeSheet.workbookId, activeSheet.sheetName, activeBannerColumnName)
+        } else {
+            emptyList()
+        }
+    }
+    val distinctBannerValues = remember(sheetBannerValues, activeSheet.sampleRow, activeBannerColumnName, draft?.bannerValueColors) {
+        val merged = LinkedHashSet<String>()
+        if (activeBannerColumnName != null) {
+            activeSheet.sampleRow[activeBannerColumnName]?.trim()?.takeIf { it.isNotEmpty() }?.let(merged::add)
+        }
+        merged.addAll(sheetBannerValues)
+        draft?.bannerValueColors?.keys?.forEach { key ->
+            key.trim().takeIf { it.isNotEmpty() }?.let(merged::add)
+        }
+        merged.sortedWith(String.CASE_INSENSITIVE_ORDER)
+    }
+
+    if (showAddBannerValueDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showAddBannerValueDialog = false
+                newBannerValueText = ""
+            },
+            title = { Text("Add Custom Banner Value") },
+            text = {
+                OutlinedTextField(
+                    value = newBannerValueText,
+                    onValueChange = { newBannerValueText = it },
+                    label = { Text("Exact cell value") },
+                    placeholder = { Text("e.g. Zone A, VIP, Hold") },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = newBannerValueText.trim()
+                        showAddBannerValueDialog = false
+                        newBannerValueText = ""
+                        if (cleaned.isNotEmpty()) {
+                            val current = draft
+                            val initial = current?.bannerValueColors?.get(cleaned)
+                                ?: com.cardscan.app.domain.BannerColorResolver.colorForValue(cleaned)
+                            colorPickerRequest = ColorPickerRequest(
+                                title = "Banner Color: $cleaned",
+                                initialHex = initial,
+                                swatches = ACCENT_SWATCHES,
+                                onSelect = { hex ->
+                                    val latest = draft ?: return@ColorPickerRequest
+                                    val updated = if (hex == null) {
+                                        latest.bannerValueColors - cleaned
+                                    } else {
+                                        latest.bannerValueColors + (cleaned to hex)
+                                    }
+                                    draft = latest.copy(bannerValueColors = updated)
+                                },
+                            )
+                        }
+                    }
+                ) {
+                    Text("Pick Color")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showAddBannerValueDialog = false
+                        newBannerValueText = ""
+                    }
+                ) { Text("Cancel") }
+            },
+        )
+    }
 
     if (showNewTemplateDialog) {
         AlertDialog(
@@ -560,6 +648,7 @@ fun CardStudioScreen(
                                         borderColorHex = null,
                                         bannerTextHex = null,
                                         useSemanticBannerColor = true,
+                                        bannerValueColors = emptyMap(),
                                         showTopBanner = true,
                                         showHeaderSection = true,
                                         showPillTags = true,
@@ -657,8 +746,11 @@ fun CardStudioScreen(
                 item(key = "tab_colors", contentType = "editor_panel") {
                     ColorsPanel(
                         template = currentDraft,
+                        bannerColumnName = activeBannerColumnName,
+                        distinctBannerValues = distinctBannerValues,
                         onUpdate = { draft = it },
                         onOpenHexPicker = { req -> colorPickerRequest = req },
+                        onAddCustomBannerValue = { showAddBannerValueDialog = true },
                     )
                 }
             }

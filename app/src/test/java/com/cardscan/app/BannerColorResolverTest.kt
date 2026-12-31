@@ -66,5 +66,22 @@ class BannerColorResolverTest {
     fun blankValueReturnsNullFromOrNull() {
         assertNull(BannerColorResolver.colorForValueOrNull(""))
         assertNull(BannerColorResolver.colorForValueOrNull("   "))
+        assertNull(BannerColorResolver.resolveBannerColor("   ", mapOf("READY" to 0xFF166534)))
+    }
+
+    @Test
+    fun resolveBannerColorUsesCustomColorWhenConfiguredAndFallsBackToUniqueAutoColor() {
+        val customMap = mapOf(
+            "Zone A" to 0xFFBE123C,
+            "READY" to 0xFF166534,
+        )
+
+        assertEquals(0xFFBE123C, BannerColorResolver.resolveBannerColor("Zone A", customMap))
+        assertEquals(0xFFBE123C, BannerColorResolver.resolveBannerColor("  Zone A  ", customMap))
+        assertEquals(0xFF166534, BannerColorResolver.resolveBannerColor("READY", customMap))
+        assertEquals(
+            BannerColorResolver.colorForValue("Zone B"),
+            BannerColorResolver.resolveBannerColor("Zone B", customMap),
+        )
     }
 }

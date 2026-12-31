@@ -250,6 +250,12 @@ class MainViewModel(
         _studioSheetName.value = sheetName
     }
 
+    suspend fun getDistinctColumnValues(
+        workbookId: Long,
+        sheetName: String,
+        columnName: String,
+    ): List<String> = repository.getDistinctValuesForColumn(workbookId, sheetName, columnName)
+
     fun updateQueryInput(value: String) {
         _queryInput.value = value
     }

@@ -116,8 +116,8 @@ fun DataResultCard(
     val rawBannerValue = bannerSlot?.let { rowValues[it.columnName] }.orEmpty().trim()
     val bannerText = rawBannerValue.ifBlank { "MATCHED" }
     val bannerStyle = template.topBannerStyle
-    val valueBannerColor = remember(rawBannerValue) {
-        BannerColorResolver.colorForValueOrNull(rawBannerValue)?.let(::Color)
+    val valueBannerColor = remember(rawBannerValue, template.bannerValueColors) {
+        BannerColorResolver.resolveBannerColor(rawBannerValue, template.bannerValueColors)?.let(::Color)
     }
     val computedBannerBg = if (template.useSemanticBannerColor && valueBannerColor != null) {
         valueBannerColor

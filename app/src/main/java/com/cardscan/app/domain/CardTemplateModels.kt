@@ -130,6 +130,7 @@ data class CardTemplate(
     val borderColorHex: Long? = null,
     val bannerTextHex: Long? = null,
     val useSemanticBannerColor: Boolean = true,
+    val bannerValueColors: Map<String, Long> = emptyMap(),
     // Section Visibility & Ordering
     val showTopBanner: Boolean = true,
     val showHeaderSection: Boolean = true,

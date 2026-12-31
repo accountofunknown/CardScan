@@ -61,6 +61,7 @@ class DefaultTemplateBuilderTest {
             borderColorHex = 0xFF334155,
             bannerTextHex = 0xFFFDE68A,
             useSemanticBannerColor = false,
+            bannerValueColors = mapOf("Zone A" to 0xFFBE123C, "Hold" to 0xFFB45309),
             showTopBanner = true,
             showDividers = false,
             showSheetTag = false,
@@ -117,6 +118,8 @@ class DefaultTemplateBuilderTest {
         assertEquals(0.80f, decoded.styleFor(CardSection.HEADER).widthFraction)
         assertEquals(96, decoded.styleFor(CardSection.HEADER).minHeightDp)
         assertEquals(0xFF1960A3, decoded.topBannerStyle.backgroundHex)
+        assertEquals(0xFFBE123C, decoded.bannerValueColors["Zone A"])
+        assertEquals(0xFFB45309, decoded.bannerValueColors["Hold"])
         assertTrue(decoded.styleFor(CardSection.PILLS).isDefault)
 
         // Verify legacy v1.0/v1.1/v1.2 JSON without sectionStyles still deserializes cleanly
@@ -126,6 +129,7 @@ class DefaultTemplateBuilderTest {
         assertEquals(1.0f, legacy.widthFraction)
         assertEquals(0, legacy.minHeightDp)
         assertTrue(legacy.topBannerStyle.isDefault)
+        assertTrue(legacy.bannerValueColors.isEmpty())
         assertTrue(legacy.sectionStyles.isEmpty())
         assertFalse(customized.useSemanticBannerColor)
     }

@@ -445,6 +445,7 @@ private fun StudioRoute(viewModel: MainViewModel, modifier: Modifier = Modifier)
         onSaveTemplate = viewModel::saveTemplate,
         onCreateTemplate = viewModel::createNewTemplate,
         onDeleteTemplate = viewModel::deleteTemplate,
+        onLoadDistinctColumnValues = viewModel::getDistinctColumnValues,
         modifier = modifier,
     )
 }

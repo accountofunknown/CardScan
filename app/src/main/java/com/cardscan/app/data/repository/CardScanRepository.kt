@@ -432,6 +432,36 @@ class CardScanRepository(
             db.worksheetDao().setWorksheetActive(workbookId, sheetName, active)
         }
 
+    /**
+     * Streams rows in 500-row pages on [Dispatchers.IO] to collect distinct non-blank values
+     * for [columnName] without loading the full worksheet into RAM.
+     */
+    suspend fun getDistinctValuesForColumn(
+        workbookId: Long,
+        sheetName: String,
+        columnName: String,
+        maxDistinct: Int = 100,
+    ): List<String> = withContext(Dispatchers.IO) {
+        if (columnName.isBlank()) return@withContext emptyList()
+        val ctx = currentCoroutineContext()
+        val distinct = LinkedHashSet<String>()
+        var lastRowId = 0L
+        while (distinct.size < maxDistinct) {
+            ctx.ensureActive()
+            val page = db.sheetRowDao().getRowsForSheetPage(workbookId, sheetName, lastRowId, 500)
+            if (page.isEmpty()) break
+            for (row in page) {
+                val cell = decodeMap(row.valuesJson)[columnName]?.trim().orEmpty()
+                if (cell.isNotEmpty()) {
+                    distinct.add(cell)
+                    if (distinct.size >= maxDistinct) break
+                }
+            }
+            lastRowId = page.last().id
+        }
+        distinct.sortedWith(String.CASE_INSENSITIVE_ORDER)
+    }
+
     suspend fun updateKeyColumns(workbookId: Long, sheetName: String, newKeyColumns: Set<String>) =
         withContext(Dispatchers.IO) {
             val safeKeys = newKeyColumns.ifEmpty { return@withContext }

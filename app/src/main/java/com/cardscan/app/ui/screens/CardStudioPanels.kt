@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ExpandLess
@@ -40,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cardscan.app.domain.AccentPreset
+import com.cardscan.app.domain.BannerColorResolver
 import com.cardscan.app.domain.CardDensity
 import com.cardscan.app.domain.CardFontScale
 import com.cardscan.app.domain.CardSection
@@ -189,8 +191,11 @@ internal fun SizeAndShapePanel(
 @Composable
 internal fun ColorsPanel(
     template: CardTemplate,
+    bannerColumnName: String?,
+    distinctBannerValues: List<String>,
     onUpdate: (CardTemplate) -> Unit,
     onOpenHexPicker: (ColorPickerRequest) -> Unit,
+    onAddCustomBannerValue: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -223,6 +228,17 @@ internal fun ColorsPanel(
                 Switch(
                     checked = template.useSemanticBannerColor,
                     onCheckedChange = { onUpdate(template.copy(useSemanticBannerColor = it)) },
+                )
+            }
+
+            if (template.useSemanticBannerColor) {
+                BannerValueColorsSection(
+                    template = template,
+                    bannerColumnName = bannerColumnName,
+                    distinctBannerValues = distinctBannerValues,
+                    onUpdate = onUpdate,
+                    onOpenHexPicker = onOpenHexPicker,
+                    onAddCustomBannerValue = onAddCustomBannerValue,
                 )
             }
 
@@ -333,6 +349,171 @@ internal fun ColorsPanel(
                     )
                 },
             )
+        }
+    }
+}
+
+@Composable
+private fun BannerValueColorsSection(
+    template: CardTemplate,
+    bannerColumnName: String?,
+    distinctBannerValues: List<String>,
+    onUpdate: (CardTemplate) -> Unit,
+    onOpenHexPicker: (ColorPickerRequest) -> Unit,
+    onAddCustomBannerValue: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (bannerColumnName != null) {
+                            "Value Colors ($bannerColumnName)"
+                        } else {
+                            "Value Colors"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Tap any value to pick a custom color",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (template.bannerValueColors.isNotEmpty()) {
+                        TextButton(
+                            onClick = { onUpdate(template.copy(bannerValueColors = emptyMap())) },
+                        ) {
+                            Text("Reset", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    if (bannerColumnName != null) {
+                        IconButton(
+                            onClick = onAddCustomBannerValue,
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Add custom value color",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (bannerColumnName == null) {
+                Text(
+                    text = "Assign a column to Top Banner in Fields to customize colors per value.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else if (distinctBannerValues.isEmpty()) {
+                Text(
+                    text = "No values found yet for $bannerColumnName. Tap + to pre-assign a value color.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                distinctBannerValues.forEach { value ->
+                    val customHex = template.bannerValueColors[value]
+                    val effectiveHex = customHex ?: BannerColorResolver.colorForValue(value)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onOpenHexPicker(
+                                    ColorPickerRequest(
+                                        title = "Banner Color: $value",
+                                        initialHex = effectiveHex,
+                                        swatches = ACCENT_SWATCHES,
+                                        onSelect = { hex ->
+                                            val updated = if (hex == null) {
+                                                template.bannerValueColors - value
+                                            } else {
+                                                template.bannerValueColors + (value to hex)
+                                            }
+                                            onUpdate(template.copy(bannerValueColors = updated))
+                                        },
+                                    )
+                                )
+                            },
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Surface(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                                shape = CircleShape,
+                                color = Color(effectiveHex),
+                            ) {}
+                            Text(
+                                text = value,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = if (customHex != null) "Custom" else "Auto",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (customHex != null) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                            if (customHex != null) {
+                                IconButton(
+                                    onClick = {
+                                        onUpdate(template.copy(bannerValueColors = template.bannerValueColors - value))
+                                    },
+                                    modifier = Modifier.size(26.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.RestartAlt,
+                                        contentDescription = "Reset $value to auto color",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
