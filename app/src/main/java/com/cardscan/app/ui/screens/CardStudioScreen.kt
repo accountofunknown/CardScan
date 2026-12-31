@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import com.cardscan.app.R
 import com.cardscan.app.domain.AccentPreset
+import com.cardscan.app.domain.BannerColorResolver
 import com.cardscan.app.domain.CardDensity
 import com.cardscan.app.domain.CardFontScale
 import com.cardscan.app.domain.CardSection
@@ -73,7 +75,16 @@ internal data class ColorPickerRequest(
     val title: String,
     val initialHex: Long?,
     val swatches: List<Long>,
+    val assignedColorOwners: Map<Long, String> = emptyMap(),
     val onSelect: (Long?) -> Unit,
+)
+
+private data class PendingBannerColorConflict(
+    val targetValue: String,
+    val conflictingValue: String,
+    val columnName: String,
+    val chosenHex: Long,
+    val suggestedUnassignedHex: Long,
 )
 
 internal val ACCENT_SWATCHES: List<Long> = listOf(
@@ -186,6 +197,7 @@ fun CardStudioScreen(
     var previewBannerValueOverride by remember(activeSheet.workbookId, activeSheet.sheetName) {
         mutableStateOf<String?>(null)
     }
+    var pendingColorConflict by remember { mutableStateOf<PendingBannerColorConflict?>(null) }
 
     val activeBannerColumnName = remember(draft?.slots) {
         draft?.slots
@@ -240,20 +252,48 @@ fun CardStudioScreen(
                         if (cleaned.isNotEmpty()) {
                             val current = draft
                             val initial = current?.bannerValueColors?.get(cleaned)
-                                ?: com.cardscan.app.domain.BannerColorResolver.colorForValue(cleaned)
+                                ?: BannerColorResolver.colorForValue(cleaned)
+                            val owners = BannerColorResolver.assignedColorOwners(
+                                excludeValue = cleaned,
+                                allDistinctValues = distinctBannerValues,
+                                customValueColors = current?.bannerValueColors.orEmpty(),
+                            )
                             colorPickerRequest = ColorPickerRequest(
                                 title = "Banner Color: $cleaned",
                                 initialHex = initial,
                                 swatches = ACCENT_SWATCHES,
+                                assignedColorOwners = owners,
                                 onSelect = { hex ->
                                     val latest = draft ?: return@ColorPickerRequest
-                                    val updated = if (hex == null) {
-                                        latest.bannerValueColors - cleaned
+                                    if (hex == null) {
+                                        draft = latest.copy(bannerValueColors = latest.bannerValueColors - cleaned)
+                                        previewBannerValueOverride = cleaned
                                     } else {
-                                        latest.bannerValueColors + (cleaned to hex)
+                                        val conflictOwner = BannerColorResolver.findColorConflict(
+                                            targetValue = cleaned,
+                                            candidateHex = hex,
+                                            allDistinctValues = distinctBannerValues,
+                                            customValueColors = latest.bannerValueColors,
+                                        )
+                                        if (conflictOwner != null) {
+                                            val suggested = BannerColorResolver.suggestUnassignedColor(
+                                                targetValue = cleaned,
+                                                allDistinctValues = distinctBannerValues,
+                                                customValueColors = latest.bannerValueColors,
+                                                excludedHex = hex,
+                                            )
+                                            pendingColorConflict = PendingBannerColorConflict(
+                                                targetValue = cleaned,
+                                                conflictingValue = conflictOwner,
+                                                columnName = activeBannerColumnName ?: "Top Banner",
+                                                chosenHex = hex,
+                                                suggestedUnassignedHex = suggested,
+                                            )
+                                        } else {
+                                            draft = latest.copy(bannerValueColors = latest.bannerValueColors + (cleaned to hex))
+                                            previewBannerValueOverride = cleaned
+                                        }
                                     }
-                                    draft = latest.copy(bannerValueColors = updated)
-                                    previewBannerValueOverride = cleaned
                                 },
                             )
                         }
@@ -439,15 +479,180 @@ fun CardStudioScreen(
         )
     }
 
+    fun openBannerValueColorPicker(targetValue: String, initialHexOverride: Long? = null) {
+        val current = draft ?: return
+        val cleaned = targetValue.trim()
+        if (cleaned.isEmpty()) return
+        val initial = initialHexOverride
+            ?: current.bannerValueColors[cleaned]
+            ?: BannerColorResolver.colorForValue(cleaned)
+        val owners = BannerColorResolver.assignedColorOwners(
+            excludeValue = cleaned,
+            allDistinctValues = distinctBannerValues,
+            customValueColors = current.bannerValueColors,
+        )
+        colorPickerRequest = ColorPickerRequest(
+            title = "Banner Color: $cleaned",
+            initialHex = initial,
+            swatches = ACCENT_SWATCHES,
+            assignedColorOwners = owners,
+            onSelect = { hex ->
+                val latest = draft ?: return@ColorPickerRequest
+                if (hex == null) {
+                    draft = latest.copy(bannerValueColors = latest.bannerValueColors - cleaned)
+                    previewBannerValueOverride = cleaned
+                } else {
+                    val conflictOwner = BannerColorResolver.findColorConflict(
+                        targetValue = cleaned,
+                        candidateHex = hex,
+                        allDistinctValues = distinctBannerValues,
+                        customValueColors = latest.bannerValueColors,
+                    )
+                    if (conflictOwner != null) {
+                        val suggested = BannerColorResolver.suggestUnassignedColor(
+                            targetValue = cleaned,
+                            allDistinctValues = distinctBannerValues,
+                            customValueColors = latest.bannerValueColors,
+                            excludedHex = hex,
+                        )
+                        pendingColorConflict = PendingBannerColorConflict(
+                            targetValue = cleaned,
+                            conflictingValue = conflictOwner,
+                            columnName = activeBannerColumnName ?: "Top Banner",
+                            chosenHex = hex,
+                            suggestedUnassignedHex = suggested,
+                        )
+                    } else {
+                        draft = latest.copy(bannerValueColors = latest.bannerValueColors + (cleaned to hex))
+                        previewBannerValueOverride = cleaned
+                    }
+                }
+            },
+        )
+    }
+
     colorPickerRequest?.let { req ->
         HexColorPickerDialog(
             title = req.title,
             initialHex = req.initialHex,
             swatches = req.swatches,
+            assignedColorOwners = req.assignedColorOwners,
             onDismiss = { colorPickerRequest = null },
             onConfirm = { chosenHex ->
                 req.onSelect(chosenHex)
                 colorPickerRequest = null
+            },
+        )
+    }
+
+    pendingColorConflict?.let { conflict ->
+        AlertDialog(
+            onDismissRequest = { pendingColorConflict = null },
+            title = { Text("Color Already Assigned") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                            shape = CircleShape,
+                            color = Color(conflict.chosenHex),
+                        ) {}
+                        Text(
+                            text = formatHexColor(conflict.chosenHex),
+                            style = MonoSmallStyle,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    Text(
+                        text = "This color is already assigned to "${conflict.conflictingValue}" in the "${conflict.columnName}" Top Banner column. Keep this same color for "${conflict.targetValue}", or assign an unassigned color?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                                shape = CircleShape,
+                                color = Color(conflict.suggestedUnassignedHex),
+                            ) {}
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Suggested unassigned color",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = formatHexColor(conflict.suggestedUnassignedHex),
+                                    style = MonoSmallStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val latest = draft
+                        if (latest != null) {
+                            draft = latest.copy(
+                                bannerValueColors = latest.bannerValueColors + (conflict.targetValue to conflict.suggestedUnassignedHex)
+                            )
+                            previewBannerValueOverride = conflict.targetValue
+                        }
+                        pendingColorConflict = null
+                    },
+                ) {
+                    Text("Use Unassigned")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            val target = conflict.targetValue
+                            val suggested = conflict.suggestedUnassignedHex
+                            pendingColorConflict = null
+                            openBannerValueColorPicker(target, initialHexOverride = suggested)
+                        },
+                    ) {
+                        Text("Pick Another")
+                    }
+                    TextButton(
+                        onClick = {
+                            val latest = draft
+                            if (latest != null) {
+                                draft = latest.copy(
+                                    bannerValueColors = latest.bannerValueColors + (conflict.targetValue to conflict.chosenHex)
+                                )
+                                previewBannerValueOverride = conflict.targetValue
+                            }
+                            pendingColorConflict = null
+                        },
+                    ) {
+                        Text("Keep Anyway")
+                    }
+                }
             },
         )
     }
@@ -767,6 +972,7 @@ fun CardStudioScreen(
                         onUpdate = { draft = it },
                         onOpenHexPicker = { req -> colorPickerRequest = req },
                         onAddCustomBannerValue = { showAddBannerValueDialog = true },
+                        onPickBannerValueColor = { value -> openBannerValueColorPicker(value) },
                         onPreviewBannerValue = { previewBannerValueOverride = it },
                     )
                 }

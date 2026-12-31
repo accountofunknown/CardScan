@@ -120,4 +120,78 @@ class BannerColorResolverTest {
             BannerColorResolver.resolveEffectiveBannerColor("VIP", false, customMap, null, accent),
         )
     }
+
+    @Test
+    fun rgbAndHslConversionsRoundTripAccurately() {
+        val samples = listOf(
+            0xFF005D42L,
+            0xFF972B19L,
+            0xFF1960A3L,
+            0xFF7C3AEDL,
+            0xFFFF0000L,
+            0xFF00FF00L,
+            0xFF0000FFL,
+            0xFFFFFFFFL,
+            0xFF000000L,
+            0xFF808080L,
+        )
+        for (argb in samples) {
+            val rgb = BannerColorResolver.argbToRgb(argb)
+            assertEquals(argb, BannerColorResolver.rgbToArgb(rgb.r, rgb.g, rgb.b))
+
+            val hsl = BannerColorResolver.argbToHsl(argb)
+            val roundTripped = BannerColorResolver.hslToArgb(hsl.h, hsl.s, hsl.l)
+            val rtRgb = BannerColorResolver.argbToRgb(roundTripped)
+            assertTrue("R drift <= 1 for ${argb.toString(16)}", kotlin.math.abs(rgb.r - rtRgb.r) <= 1)
+            assertTrue("G drift <= 1 for ${argb.toString(16)}", kotlin.math.abs(rgb.g - rtRgb.g) <= 1)
+            assertTrue("B drift <= 1 for ${argb.toString(16)}", kotlin.math.abs(rgb.b - rtRgb.b) <= 1)
+        }
+        // Clamping check
+        assertEquals(0xFF00FF00L, BannerColorResolver.rgbToArgb(-20, 300, 0))
+    }
+
+    @Test
+    fun findColorConflictDetectsDuplicateCustomAndAutoColorsWhileIgnoringSelf() {
+        val values = listOf("Zone A", "Zone B", "Zone C")
+        val custom = mapOf("Zone A" to 0xFF166534L)
+
+        // Assigning Zone A's custom color to Zone B triggers conflict with Zone A
+        assertEquals(
+            "Zone A",
+            BannerColorResolver.findColorConflict("Zone B", 0xFF166534L, values, custom),
+        )
+        // Re-selecting Zone A's own color for Zone A is NOT a conflict
+        assertNull(
+            BannerColorResolver.findColorConflict("Zone A", 0xFF166534L, values, custom),
+        )
+        // Assigning Zone C's auto-assigned color to Zone B triggers conflict with Zone C
+        val zoneCAuto = BannerColorResolver.colorForValue("Zone C")
+        assertEquals(
+            "Zone C",
+            BannerColorResolver.findColorConflict("Zone B", zoneCAuto, values, custom),
+        )
+        // Assigned owners map excludes the target value itself
+        val ownersForB = BannerColorResolver.assignedColorOwners("Zone B", values, custom)
+        assertEquals("Zone A", ownersForB[0xFF166534L])
+        assertEquals("Zone C", ownersForB[zoneCAuto])
+    }
+
+    @Test
+    fun suggestUnassignedColorAlwaysReturnsUnusedColorInColumn() {
+        val values = (1..25).map { "Zone $it" }
+        val custom = mapOf("Zone 1" to 0xFF166534L, "Zone 2" to 0xFFBE123CL)
+
+        val suggested = BannerColorResolver.suggestUnassignedColor(
+            targetValue = "Zone 3",
+            allDistinctValues = values,
+            customValueColors = custom,
+            excludedHex = 0xFF166534L,
+        )
+
+        assertEquals(0xFFL, (suggested ushr 24) and 0xFFL)
+        assertNull(
+            BannerColorResolver.findColorConflict("Zone 3", suggested, values, custom),
+        )
+        assertNotEquals(0xFF166534L, suggested)
+    }
 }

@@ -1,7 +1,13 @@
 package com.cardscan.app.domain
 
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+
+data class RgbChannels(val r: Int, val g: Int, val b: Int)
+
+data class HslChannels(val h: Float, val s: Float, val l: Float)
 
 /**
  * Deterministically maps any Top Banner cell value to a rich, high-contrast ARGB color
@@ -96,11 +102,51 @@ object BannerColorResolver {
         return z xor (z ushr 31)
     }
 
-    private fun hslToArgb(hDeg: Float, s: Float, l: Float): Long {
+    fun argbToRgb(argb: Long): RgbChannels = RgbChannels(
+        r = ((argb ushr 16) and 0xFFL).toInt(),
+        g = ((argb ushr 8) and 0xFFL).toInt(),
+        b = (argb and 0xFFL).toInt(),
+    )
+
+    fun rgbToArgb(r: Int, g: Int, b: Int): Long {
+        val cr = r.coerceIn(0, 255).toLong()
+        val cg = g.coerceIn(0, 255).toLong()
+        val cb = b.coerceIn(0, 255).toLong()
+        return (0xFFL shl 24) or (cr shl 16) or (cg shl 8) or cb
+    }
+
+    fun argbToHsl(argb: Long): HslChannels {
+        val rgb = argbToRgb(argb)
+        val r = rgb.r / 255f
+        val g = rgb.g / 255f
+        val b = rgb.b / 255f
+
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val delta = maxC - minC
+        val l = (maxC + minC) / 2f
+
+        if (delta == 0f) {
+            return HslChannels(0f, 0f, l)
+        }
+
+        val s = delta / (1f - abs(2f * l - 1f))
+        val rawH = when (maxC) {
+            r -> ((g - b) / delta) % 6f
+            g -> ((b - r) / delta) + 2f
+            else -> ((r - g) / delta) + 4f
+        }
+        val h = ((rawH * 60f) + 360f) % 360f
+        return HslChannels(h, s.coerceIn(0f, 1f), l.coerceIn(0f, 1f))
+    }
+
+    fun hslToArgb(hDeg: Float, s: Float, l: Float): Long {
+        val cs = s.coerceIn(0f, 1f)
+        val cl = l.coerceIn(0f, 1f)
         val h = ((hDeg % 360f) + 360f) % 360f
-        val c = (1f - abs(2f * l - 1f)) * s
+        val c = (1f - abs(2f * cl - 1f)) * cs
         val x = c * (1f - abs((h / 60f) % 2f - 1f))
-        val m = l - c / 2f
+        val m = cl - c / 2f
 
         val (r1, g1, b1) = when {
             h < 60f -> Triple(c, x, 0f)
@@ -116,5 +162,112 @@ object BannerColorResolver {
         val b = ((b1 + m) * 255f).roundToInt().coerceIn(0, 255)
 
         return (0xFFL shl 24) or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
+    }
+
+    /**
+     * Checks whether [candidateHex] is already assigned to a different distinct value
+     * in the same Top Banner column (either explicitly via [customValueColors] or
+     * automatically via [colorForValue]). Returns the conflicting value name, or `null`
+     * if [candidateHex] is unassigned.
+     */
+    fun findColorConflict(
+        targetValue: String,
+        candidateHex: Long,
+        allDistinctValues: Collection<String>,
+        customValueColors: Map<String, Long>,
+    ): String? {
+        val target = targetValue.trim()
+        val candidateRgb = candidateHex and 0x00FFFFFFL
+
+        // 1. Check explicitly assigned custom colors first
+        for ((otherRaw, hex) in customValueColors) {
+            val other = otherRaw.trim()
+            if (other.isEmpty() || other == target) continue
+            if ((hex and 0x00FFFFFFL) == candidateRgb) return other
+        }
+
+        // 2. Check effective colors of all other distinct values in the column
+        for (otherRaw in allDistinctValues) {
+            val other = otherRaw.trim()
+            if (other.isEmpty() || other == target) continue
+            val effectiveHex = customValueColors[other] ?: colorForValue(other)
+            if ((effectiveHex and 0x00FFFFFFL) == candidateRgb) return other
+        }
+
+        return null
+    }
+
+    /**
+     * Returns a map of `0xFFRRGGBB -> ownerValue` for all other distinct values in the
+     * Top Banner column (excluding [excludeValue]), used for live conflict warnings in the picker.
+     */
+    fun assignedColorOwners(
+        excludeValue: String,
+        allDistinctValues: Collection<String>,
+        customValueColors: Map<String, Long>,
+    ): Map<Long, String> {
+        val excluded = excludeValue.trim()
+        val owners = LinkedHashMap<Long, String>()
+
+        for ((otherRaw, hex) in customValueColors) {
+            val other = otherRaw.trim()
+            if (other.isEmpty() || other == excluded) continue
+            val opaque = 0xFF000000L or (hex and 0x00FFFFFFL)
+            owners.putIfAbsent(opaque, other)
+        }
+        for (otherRaw in allDistinctValues) {
+            val other = otherRaw.trim()
+            if (other.isEmpty() || other == excluded) continue
+            val effectiveHex = customValueColors[other] ?: colorForValue(other)
+            val opaque = 0xFF000000L or (effectiveHex and 0x00FFFFFFL)
+            owners.putIfAbsent(opaque, other)
+        }
+        return owners
+    }
+
+    /**
+     * Generates a rich, readable `0xFFRRGGBB` color that is guaranteed not to collide
+     * with any color currently assigned (custom or auto) to values in the same column
+     * or with [excludedHex].
+     */
+    fun suggestUnassignedColor(
+        targetValue: String,
+        allDistinctValues: Collection<String>,
+        customValueColors: Map<String, Long>,
+        excludedHex: Long? = null,
+    ): Long {
+        val usedRgb = HashSet<Long>()
+        excludedHex?.let { usedRgb.add(it and 0x00FFFFFFL) }
+        for ((_, hex) in customValueColors) {
+            usedRgb.add(hex and 0x00FFFFFFL)
+        }
+        for (otherRaw in allDistinctValues) {
+            val other = otherRaw.trim()
+            if (other.isEmpty()) continue
+            val effectiveHex = customValueColors[other] ?: colorForValue(other)
+            usedRgb.add(effectiveHex and 0x00FFFFFFL)
+        }
+
+        val baseHsl = argbToHsl(colorForValue(targetValue.ifBlank { "default" }))
+        val goldenAngle = 137.508f
+        for (step in 1..256) {
+            val h = (baseHsl.h + step * goldenAngle) % 360f
+            val s = 0.64f + ((step % 5) * 0.04f)
+            val l = 0.34f + (((step / 5) % 4) * 0.03f)
+            val candidate = hslToArgb(h, s, l)
+            if ((candidate and 0x00FFFFFFL) !in usedRgb) {
+                return candidate
+            }
+        }
+        // Fallback linear RGB probe if somehow all 256 HSL steps collided
+        for (r in 32..200 step 17) {
+            for (g in 32..200 step 19) {
+                for (b in 32..200 step 23) {
+                    val candidate = rgbToArgb(r, g, b)
+                    if ((candidate and 0x00FFFFFFL) !in usedRgb) return candidate
+                }
+            }
+        }
+        return 0xFF005D42L
     }
 }

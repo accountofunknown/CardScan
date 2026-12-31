@@ -199,6 +199,7 @@ internal fun ColorsPanel(
     onUpdate: (CardTemplate) -> Unit,
     onOpenHexPicker: (ColorPickerRequest) -> Unit,
     onAddCustomBannerValue: () -> Unit,
+    onPickBannerValueColor: (String) -> Unit,
     onPreviewBannerValue: (String) -> Unit,
 ) {
     Surface(
@@ -241,8 +242,8 @@ internal fun ColorsPanel(
                     bannerColumnName = bannerColumnName,
                     distinctBannerValues = distinctBannerValues,
                     onUpdate = onUpdate,
-                    onOpenHexPicker = onOpenHexPicker,
                     onAddCustomBannerValue = onAddCustomBannerValue,
+                    onPickBannerValueColor = onPickBannerValueColor,
                     onPreviewBannerValue = onPreviewBannerValue,
                 )
             }
@@ -364,8 +365,8 @@ private fun BannerValueColorsSection(
     bannerColumnName: String?,
     distinctBannerValues: List<String>,
     onUpdate: (CardTemplate) -> Unit,
-    onOpenHexPicker: (ColorPickerRequest) -> Unit,
     onAddCustomBannerValue: () -> Unit,
+    onPickBannerValueColor: (String) -> Unit,
     onPreviewBannerValue: (String) -> Unit,
 ) {
     var showAllValues by remember(bannerColumnName) { mutableStateOf(false) }
@@ -483,22 +484,7 @@ private fun BannerValueColorsSection(
                             .fillMaxWidth()
                             .clickable {
                                 onPreviewBannerValue(value)
-                                onOpenHexPicker(
-                                    ColorPickerRequest(
-                                        title = "Banner Color: $value",
-                                        initialHex = effectiveHex,
-                                        swatches = ACCENT_SWATCHES,
-                                        onSelect = { hex ->
-                                            val updated = if (hex == null) {
-                                                template.bannerValueColors - value
-                                            } else {
-                                                template.bannerValueColors + (value to hex)
-                                            }
-                                            onUpdate(template.copy(bannerValueColors = updated))
-                                            onPreviewBannerValue(value)
-                                        },
-                                    )
-                                )
+                                onPickBannerValueColor(value)
                             },
                         shape = RoundedCornerShape(8.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLowest,
