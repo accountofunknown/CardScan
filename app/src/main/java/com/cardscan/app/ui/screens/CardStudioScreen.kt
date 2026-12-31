@@ -570,7 +570,7 @@ fun CardStudioScreen(
                         )
                     }
                     Text(
-                        text = "This color is already assigned to "${conflict.conflictingValue}" in the "${conflict.columnName}" Top Banner column. Keep this same color for "${conflict.targetValue}", or assign an unassigned color?",
+                        text = "This color is already assigned to \"${conflict.conflictingValue}\" in the \"${conflict.columnName}\" Top Banner column. Keep this same color for \"${conflict.targetValue}\", or assign an unassigned color?",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

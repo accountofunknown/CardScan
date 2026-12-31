@@ -364,7 +364,7 @@ internal fun HexColorPickerDialog(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
                     ) {
                         Text(
-                            text = "Already assigned to "$conflictOwner" in this Top Banner column",
+                            text = "Already assigned to \"$conflictOwner\" in this Top Banner column",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onErrorContainer,
