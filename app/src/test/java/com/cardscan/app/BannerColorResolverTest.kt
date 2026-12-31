@@ -84,4 +84,40 @@ class BannerColorResolverTest {
             BannerColorResolver.resolveBannerColor("Zone B", customMap),
         )
     }
+
+    @Test
+    fun effectiveBannerColorRespectsToggleCustomOverridesAndSectionFallback() {
+        val customMap = mapOf("VIP" to 0xFF7C3AED)
+        val sectionBg = 0xFF1960A3L
+        val accent = 0xFF005D42L
+
+        // Toggle ON: custom per-value color beats static section background
+        assertEquals(
+            0xFF7C3AED,
+            BannerColorResolver.resolveEffectiveBannerColor("VIP", true, customMap, sectionBg, accent),
+        )
+        // Toggle ON: non-overridden value gets its unique auto color (not masked by sectionBg)
+        assertEquals(
+            BannerColorResolver.colorForValue("Standard"),
+            BannerColorResolver.resolveEffectiveBannerColor("Standard", true, customMap, sectionBg, accent),
+        )
+        // Toggle ON + blank value: falls back to sectionBg, then accent
+        assertEquals(
+            sectionBg,
+            BannerColorResolver.resolveEffectiveBannerColor("   ", true, customMap, sectionBg, accent),
+        )
+        assertEquals(
+            accent,
+            BannerColorResolver.resolveEffectiveBannerColor("", true, customMap, null, accent),
+        )
+        // Toggle OFF: forces static sectionBg (or accent if sectionBg is null)
+        assertEquals(
+            sectionBg,
+            BannerColorResolver.resolveEffectiveBannerColor("VIP", false, customMap, sectionBg, accent),
+        )
+        assertEquals(
+            accent,
+            BannerColorResolver.resolveEffectiveBannerColor("VIP", false, customMap, null, accent),
+        )
+    }
 }

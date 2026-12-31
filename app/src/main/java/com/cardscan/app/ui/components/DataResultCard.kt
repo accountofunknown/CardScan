@@ -116,15 +116,24 @@ fun DataResultCard(
     val rawBannerValue = bannerSlot?.let { rowValues[it.columnName] }.orEmpty().trim()
     val bannerText = rawBannerValue.ifBlank { "MATCHED" }
     val bannerStyle = template.topBannerStyle
-    val valueBannerColor = remember(rawBannerValue, template.bannerValueColors) {
-        BannerColorResolver.resolveBannerColor(rawBannerValue, template.bannerValueColors)?.let(::Color)
+    val accentHexValue = template.accentHex ?: template.accentPreset.hex
+    val bannerColor = remember(
+        rawBannerValue,
+        template.useSemanticBannerColor,
+        template.bannerValueColors,
+        bannerStyle.backgroundHex,
+        accentHexValue,
+    ) {
+        Color(
+            BannerColorResolver.resolveEffectiveBannerColor(
+                value = rawBannerValue,
+                useValueColoring = template.useSemanticBannerColor,
+                customValueColors = template.bannerValueColors,
+                sectionBackgroundHex = bannerStyle.backgroundHex,
+                accentHex = accentHexValue,
+            )
+        )
     }
-    val computedBannerBg = if (template.useSemanticBannerColor && valueBannerColor != null) {
-        valueBannerColor
-    } else {
-        accentColor
-    }
-    val bannerColor = bannerStyle.backgroundHex?.let(::Color) ?: computedBannerBg
     val bannerTextColor = bannerStyle.textColorHex?.let(::Color)
         ?: template.bannerTextHex?.let(::Color)
         ?: autoContrastColor(bannerColor)

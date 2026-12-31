@@ -178,12 +178,14 @@ class CardScanRepository(
             try {
                 streamProducer(
                     { sheetName, headers, suggestedKeys ->
+                        coroutineContext.ensureActive()
                         val event = StreamEvent.SheetMeta(sheetName, headers, suggestedKeys)
                         if (!channel.trySend(event).isSuccess) {
                             runBlocking { channel.send(event) }
                         }
                     },
                     { sheetName, chunk ->
+                        coroutineContext.ensureActive()
                         val event = StreamEvent.RowChunk(sheetName, chunk)
                         if (!channel.trySend(event).isSuccess) {
                             runBlocking { channel.send(event) }

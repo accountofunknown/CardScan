@@ -26,12 +26,15 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -196,6 +199,7 @@ internal fun ColorsPanel(
     onUpdate: (CardTemplate) -> Unit,
     onOpenHexPicker: (ColorPickerRequest) -> Unit,
     onAddCustomBannerValue: () -> Unit,
+    onPreviewBannerValue: (String) -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -239,6 +243,7 @@ internal fun ColorsPanel(
                     onUpdate = onUpdate,
                     onOpenHexPicker = onOpenHexPicker,
                     onAddCustomBannerValue = onAddCustomBannerValue,
+                    onPreviewBannerValue = onPreviewBannerValue,
                 )
             }
 
@@ -361,7 +366,31 @@ private fun BannerValueColorsSection(
     onUpdate: (CardTemplate) -> Unit,
     onOpenHexPicker: (ColorPickerRequest) -> Unit,
     onAddCustomBannerValue: () -> Unit,
+    onPreviewBannerValue: (String) -> Unit,
 ) {
+    var showAllValues by remember(bannerColumnName) { mutableStateOf(false) }
+    var filterQuery by remember(bannerColumnName) { mutableStateOf("") }
+
+    val orderedValues = remember(distinctBannerValues, template.bannerValueColors, filterQuery) {
+        val q = filterQuery.trim()
+        val filtered = if (q.isEmpty()) {
+            distinctBannerValues
+        } else {
+            distinctBannerValues.filter { it.contains(q, ignoreCase = true) }
+        }
+        // Pin custom-colored values to the top so user overrides are always visible first
+        filtered.sortedWith(
+            compareByDescending<String> { it in template.bannerValueColors }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it }
+        )
+    }
+    val maxCollapsed = 6
+    val visibleValues = if (showAllValues || filterQuery.isNotBlank()) {
+        orderedValues
+    } else {
+        orderedValues.take(maxCollapsed)
+    }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
@@ -380,7 +409,7 @@ private fun BannerValueColorsSection(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (bannerColumnName != null) {
-                            "Value Colors ($bannerColumnName)"
+                            "Value Colors ($bannerColumnName · ${distinctBannerValues.size})"
                         } else {
                             "Value Colors"
                         },
@@ -391,7 +420,7 @@ private fun BannerValueColorsSection(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "Tap any value to pick a custom color",
+                        text = "Tap any value to pick a custom color and preview it live",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -436,13 +465,24 @@ private fun BannerValueColorsSection(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                distinctBannerValues.forEach { value ->
+                if (distinctBannerValues.size > 8) {
+                    OutlinedTextField(
+                        value = filterQuery,
+                        onValueChange = { filterQuery = it },
+                        placeholder = { Text("Filter $bannerColumnName values…", style = MaterialTheme.typography.bodySmall) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                visibleValues.forEach { value ->
                     val customHex = template.bannerValueColors[value]
                     val effectiveHex = customHex ?: BannerColorResolver.colorForValue(value)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
+                                onPreviewBannerValue(value)
                                 onOpenHexPicker(
                                     ColorPickerRequest(
                                         title = "Banner Color: $value",
@@ -455,6 +495,7 @@ private fun BannerValueColorsSection(
                                                 template.bannerValueColors + (value to hex)
                                             }
                                             onUpdate(template.copy(bannerValueColors = updated))
+                                            onPreviewBannerValue(value)
                                         },
                                     )
                                 )
@@ -499,6 +540,7 @@ private fun BannerValueColorsSection(
                                 IconButton(
                                     onClick = {
                                         onUpdate(template.copy(bannerValueColors = template.bannerValueColors - value))
+                                        onPreviewBannerValue(value)
                                     },
                                     modifier = Modifier.size(26.dp),
                                 ) {
@@ -511,6 +553,22 @@ private fun BannerValueColorsSection(
                                 }
                             }
                         }
+                    }
+                }
+
+                if (filterQuery.isBlank() && orderedValues.size > maxCollapsed) {
+                    TextButton(
+                        onClick = { showAllValues = !showAllValues },
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    ) {
+                        Text(
+                            text = if (showAllValues) {
+                                "Show fewer"
+                            } else {
+                                "Show all ${orderedValues.size} values"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                        )
                     }
                 }
             }

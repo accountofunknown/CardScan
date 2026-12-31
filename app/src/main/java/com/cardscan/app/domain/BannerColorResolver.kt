@@ -39,6 +39,24 @@ object BannerColorResolver {
     }
 
     /**
+     * Resolves the final Top Banner background color with clear precedence:
+     * 1. When [useValueColoring] is true and [value] is non-blank: custom per-value color > unique auto color.
+     * 2. Otherwise (toggle off or blank value): [sectionBackgroundHex] > [accentHex].
+     */
+    fun resolveEffectiveBannerColor(
+        value: String,
+        useValueColoring: Boolean,
+        customValueColors: Map<String, Long>,
+        sectionBackgroundHex: Long?,
+        accentHex: Long,
+    ): Long {
+        if (useValueColoring) {
+            resolveBannerColor(value, customValueColors)?.let { return it }
+        }
+        return sectionBackgroundHex ?: accentHex
+    }
+
+    /**
      * Deterministically computes a vivid, accessible `0xFFRRGGBB` banner color for [value].
      * Identical trimmed strings always produce the exact same ARGB color.
      */

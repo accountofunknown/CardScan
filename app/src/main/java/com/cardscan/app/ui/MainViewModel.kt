@@ -127,6 +127,7 @@ class MainViewModel(
 
     private val _pendingKeyOverrides = MutableStateFlow<Map<Pair<Long, String>, Set<String>>>(emptyMap())
     private val reindexJobs = mutableMapOf<Pair<Long, String>, Job>()
+    private var previewImportJob: Job? = null
     private val lookupQueue = Channel<Pair<String, Context?>>(Channel.UNLIMITED)
 
     private val _studioSheetName = MutableStateFlow<String?>(null)
@@ -324,7 +325,8 @@ class MainViewModel(
 
     fun importFile(context: Context, uri: Uri) {
         if (_isImporting.value) return
-        viewModelScope.launch {
+        previewImportJob?.cancel()
+        previewImportJob = viewModelScope.launch {
             try {
                 val (fileName, previewRows) = repository.previewImportUri(context, uri)
                 val hasConflict = repository.hasWorkbookWithFileName(fileName)

@@ -183,6 +183,9 @@ fun CardStudioScreen(
     var colorPickerRequest by remember { mutableStateOf<ColorPickerRequest?>(null) }
     var showAddBannerValueDialog by remember { mutableStateOf(false) }
     var newBannerValueText by remember { mutableStateOf("") }
+    var previewBannerValueOverride by remember(activeSheet.workbookId, activeSheet.sheetName) {
+        mutableStateOf<String?>(null)
+    }
 
     val activeBannerColumnName = remember(draft?.slots) {
         draft?.slots
@@ -250,6 +253,7 @@ fun CardStudioScreen(
                                         latest.bannerValueColors + (cleaned to hex)
                                     }
                                     draft = latest.copy(bannerValueColors = updated)
+                                    previewBannerValueOverride = cleaned
                                 },
                             )
                         }
@@ -685,9 +689,21 @@ fun CardStudioScreen(
                         }
                     }
 
+                    val previewRowValues = remember(
+                        activeSheet.sampleRow,
+                        activeBannerColumnName,
+                        previewBannerValueOverride,
+                    ) {
+                        val overrideVal = previewBannerValueOverride
+                        if (activeBannerColumnName != null && !overrideVal.isNullOrBlank()) {
+                            activeSheet.sampleRow + (activeBannerColumnName to overrideVal)
+                        } else {
+                            activeSheet.sampleRow
+                        }
+                    }
                     DataResultCard(
                         template = currentDraft,
-                        rowValues = activeSheet.sampleRow,
+                        rowValues = previewRowValues,
                         badgeRightText = "Preview",
                         sheetName = activeSheet.sheetName,
                     )
@@ -751,6 +767,7 @@ fun CardStudioScreen(
                         onUpdate = { draft = it },
                         onOpenHexPicker = { req -> colorPickerRequest = req },
                         onAddCustomBannerValue = { showAddBannerValueDialog = true },
+                        onPreviewBannerValue = { previewBannerValueOverride = it },
                     )
                 }
             }
